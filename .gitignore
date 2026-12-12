@@ -1,0 +1,14 @@
+# Portable runtime & build artifacts
+dist/
+runtime/
+
+# Local user data (DB, config, thumbnails)
+data/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
