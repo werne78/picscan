@@ -1,0 +1,262 @@
+"""Automatisierte Tests für PicScan (Non-Destruktivität, Metadaten, Pattern, Review, API)."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from app.analyzer import parse_llm_json
+from app.config import AppConfig
+from app.copier import (
+    cleanup_previous_target_copy,
+    compute_destination_path,
+    copy_image_safely,
+    preview_target_path,
+)
+from app.database import Database
+from app.metadata import extract_image_metadata
+from app.scanner import discover_image_files, scan_single_file
+from app.tagger import find_exiftool, write_metadata_to_copy
+
+
+def _create_test_image(path: Path, size=(800, 600), color=(120, 180, 220), fmt="JPEG") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", size, color=color)
+    img.save(path, format=fmt)
+
+
+class TestPicScan(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="picscan_test_"))
+        self.src = self.tmp / "source"
+        self.dst = self.tmp / "target"
+        self.src.mkdir()
+        self.dst.mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_config_rejects_external_urls(self) -> None:
+        cfg = AppConfig(strata_base_url="http://127.0.0.1:8080/v1")
+        self.assertEqual(cfg.strata_base_url, "http://127.0.0.1:8080/v1")
+
+        cfg_local = AppConfig(strata_base_url="http://localhost:8080/v1/")
+        self.assertEqual(cfg_local.strata_base_url, "http://localhost:8080/v1")
+
+        with self.assertRaises(ValueError):
+            AppConfig(strata_base_url="https://api.openai.com/v1")
+
+    def test_metadata_detects_obvious_screenshot(self) -> None:
+        shot = self.src / "Screenshots" / "Screenshot_2025-08-01.png"
+        _create_test_image(shot, size=(1920, 1080), fmt="PNG")
+        meta = extract_image_metadata(shot, rel_path="Screenshots/Screenshot_2025-08-01.png")
+        self.assertTrue(meta["metadata"]["is_obvious_screenshot"])
+        self.assertEqual(meta["width"], 1920)
+        self.assertEqual(meta["height"], 1080)
+
+    def test_scanner_skips_nested_target_dir(self) -> None:
+        nested_target = self.src / "Sorted"
+        img1 = self.src / "Urlaub" / "strand.jpg"
+        img2 = nested_target / "Wichtig" / "2025" / "already_copied.jpg"
+        _create_test_image(img1)
+        _create_test_image(img2)
+
+        found = discover_image_files(self.src, target_dir=nested_target)
+        names = [p.name for p in found]
+        self.assertEqual(names, ["strand.jpg"])
+
+    def test_llm_json_parser_handles_fences_thinking_and_fallback(self) -> None:
+        raw = '```json\n{"category": "wichtig", "subcategory": "Familie", "confidence": 0.91, "tag": "Familie Strand!", "reason": "Schönes Familienfoto."}\n```'
+        parsed = parse_llm_json(raw)
+        self.assertEqual(parsed["category"], "wichtig")
+        self.assertEqual(parsed["tag"], "familie_strand")
+        self.assertAlmostEqual(parsed["confidence"], 0.91)
+        self.assertTrue(parsed["_parsed_ok"])
+
+        thinking_raw = (
+            '<think>Ich sehe Personen {keine JSON-Daten hier} am Strand.</think>\n'
+            'Hier ist das Ergebnis:\n'
+            '{"category": "wichtig", "subcategory": "Urlaub", "confidence": 0.95, "tag": "strand", "reason": "Urlaubsfoto am Meer."}'
+        )
+        parsed_think = parse_llm_json(thinking_raw)
+        self.assertEqual(parsed_think["category"], "wichtig")
+        self.assertEqual(parsed_think["subcategory"], "Urlaub")
+        self.assertTrue(parsed_think["_parsed_ok"])
+
+        truncated_think = '<think>Ich überlege noch was auf dem Bild ist...'
+        parsed_trunc = parse_llm_json(truncated_think)
+        self.assertEqual(parsed_trunc["category"], "unklar")
+        self.assertFalse(parsed_trunc["_parsed_ok"])
+
+        broken = parse_llm_json("Keine Ahnung was das ist")
+        self.assertEqual(broken["category"], "unklar")
+        self.assertEqual(broken["confidence"], 0.0)
+        self.assertFalse(broken["_parsed_ok"])
+
+    def test_copier_folder_pattern_review_and_nondestructive(self) -> None:
+        orig = self.src / "sub" / "IMG_1001.jpg"
+        _create_test_image(orig, color=(200, 100, 50))
+        orig_bytes = orig.read_bytes()
+        orig_hash = hashlib.sha256(orig_bytes).hexdigest()
+
+        info = scan_single_file(orig, self.src)
+        info["exif_date"] = "2024-12-24 19:30:00"
+        info["ai_subcategory"] = "Weihnachten"
+        info["ai_tag"] = "weihnachtsbaum"
+
+        cfg = AppConfig(
+            source_dir=str(self.src),
+            target_dir=str(self.dst),
+            folder_pattern="{category}/{year}",
+            filename_pattern="{date}_{category}_{tag}_{orig}.{ext}",
+        )
+
+        # 1. Zuerst in Review-Ordner kopieren
+        review_copy = copy_image_safely(info, cfg, "review", seq=1)
+        self.assertTrue(review_copy.is_file())
+        self.assertIn("Review", review_copy.parts)
+        self.assertIn("2024", review_copy.parts)
+
+        # 2. Manuelle Umklassifizierung -> Review-Kopie entfernen, neue Wichtig-Kopie anlegen
+        cleanup_previous_target_copy(str(review_copy), str(orig), str(self.dst))
+        self.assertFalse(review_copy.exists())
+
+        wichtig_copy = copy_image_safely(info, cfg, "wichtig", seq=1)
+        self.assertTrue(wichtig_copy.is_file())
+        self.assertIn("Wichtig", wichtig_copy.parts)
+        self.assertIn("2024", wichtig_copy.parts)
+
+        # 3. Kollisionsschutz testen
+        wichtig_copy_2 = copy_image_safely(info, cfg, "wichtig", seq=1)
+        self.assertNotEqual(wichtig_copy, wichtig_copy_2)
+        self.assertTrue(wichtig_copy_2.name.endswith("_1.jpg"))
+
+        # 4. Originaldatei absolut unverändert
+        self.assertTrue(orig.is_file())
+        self.assertEqual(hashlib.sha256(orig.read_bytes()).hexdigest(), orig_hash)
+
+    def test_custom_folder_pattern_preview(self) -> None:
+        cfg = AppConfig(
+            folder_pattern="{year}/{category}/{subcategory}",
+            filename_pattern="{date}_{orig}.{ext}",
+        )
+        prev = preview_target_path(cfg, "wichtig")
+        self.assertEqual(prev, "2025/Wichtig/Urlaub/2025-08-14_IMG_4821.jpg")
+
+    def test_database_upsert_duplicate_and_review(self) -> None:
+        db = Database(self.tmp / "test.db")
+        img1 = self.src / "a.jpg"
+        img2 = self.src / "b_copy.jpg"
+        _create_test_image(img1)
+        shutil.copy2(img1, img2)
+
+        info1 = scan_single_file(img1, self.src)
+        info2 = scan_single_file(img2, self.src)
+
+        id1, is_new1 = db.upsert_scanned_image(info1)
+        id2, is_new2 = db.upsert_scanned_image(info2)
+        self.assertTrue(is_new1)
+        self.assertTrue(is_new2)
+
+        dup = db.find_duplicate_by_sha256(info2["sha256"], exclude_id=id2)
+        self.assertIsNotNone(dup)
+        self.assertEqual(dup["id"], id1)
+        db.mark_duplicate(id2, id1)
+
+        db.save_analysis(
+            id1,
+            ai_category="unklar",
+            ai_subcategory="Sonstiges",
+            ai_confidence=0.45,
+            ai_tag="unklar",
+            ai_reason="Unscharf",
+            ai_model="gemma4:12b",
+            final_category="review",
+            status="needs_review",
+        )
+        stats = db.get_stats()
+        self.assertEqual(stats["total"], 2)
+        self.assertEqual(stats["duplicates"], 1)
+        self.assertEqual(stats["review"], 1)
+
+        reset_count = db.reset_review_to_pending()
+        self.assertEqual(reset_count, 1)
+        self.assertEqual(db.get_stats()["pending"], 1)
+
+    def test_fts5_search_facets_and_tag_update(self) -> None:
+        db = Database(self.tmp / "search.db")
+        img1 = self.src / "strand_urlaub.jpg"
+        _create_test_image(img1)
+        info1 = scan_single_file(img1, self.src)
+        info1["exif_date"] = "2024-07-15 14:00:00"
+        img_id, _ = db.upsert_scanned_image(info1)
+
+        db.save_analysis(
+            img_id,
+            ai_category="wichtig",
+            ai_subcategory="Urlaub",
+            ai_confidence=0.96,
+            ai_tag="strand_hund",
+            ai_keywords=["Urlaub", "Strand", "Hund", "Sonnenuntergang"],
+            ai_description="Ein Hund rennt bei Sonnenuntergang über den Sandstrand.",
+            ai_reason="Urlaubsfoto mit Hund.",
+            ai_model="qwen-test",
+            final_category="wichtig",
+            status="copied",
+        )
+
+        # Volltextsuche per Prefix-Match
+        hits, total = db.search_images(query="sonnenunterg hund", category="wichtig", year="2024")
+        self.assertEqual(total, 1)
+        self.assertEqual(hits[0]["id"], img_id)
+
+        facets = db.get_search_facets()
+        tag_names = [t["tag"] for t in facets["tags"]]
+        self.assertIn("Strand", tag_names)
+        self.assertEqual(facets["years"][0]["year"], "2024")
+
+        # Manuelle Tag-Bearbeitung aktualisiert FTS5 sofort
+        db.update_tags(img_id, keywords=["Urlaub", "Nordsee", "Golden Retriever"], description="Hund an der Nordsee.")
+        hits2, total2 = db.search_images(query="nordsee")
+        self.assertEqual(total2, 1)
+        self.assertEqual(hits2[0]["id"], img_id)
+
+    def test_exiftool_writes_only_to_copy_never_source(self) -> None:
+        orig = self.src / "family.jpg"
+        _create_test_image(orig)
+        orig_hash = hashlib.sha256(orig.read_bytes()).hexdigest()
+
+        # Sicherheitsprüfung: Schreiben auf Originaldatei muss blockiert werden
+        ok_src, _ = write_metadata_to_copy(
+            target_path=orig,
+            source_path=orig,
+            target_root=self.dst,
+            keywords=["Familie"],
+            description="Test",
+        )
+        self.assertFalse(ok_src)
+
+        # Wenn portables ExifTool vorhanden ist, echtes Schreiben in Kopie prüfen
+        if find_exiftool() is not None:
+            copy_p = self.dst / "Wichtig" / "2025" / "family_copy.jpg"
+            copy_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(orig, copy_p)
+            ok, msg = write_metadata_to_copy(
+                target_path=copy_p,
+                source_path=orig,
+                target_root=self.dst,
+                keywords=["Familie", "Urlaub", "Österreich"],
+                description="Familienfoto in den Bergen.",
+            )
+            self.assertTrue(ok, msg)
+            # Original bleibt Bit-für-Bit unverändert
+            self.assertEqual(hashlib.sha256(orig.read_bytes()).hexdigest(), orig_hash)
+
+
+if __name__ == "__main__":
+    unittest.main()
