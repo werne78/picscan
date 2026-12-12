@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PicScan — Lokale KI-Bildsortierung</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <circle cx="9" cy="10" r="2" />
+          <path d="M21 16l-5-5-4 4-2-2-5 5" />
+        </svg>
+      </div>
+      <div>
+        <h1>PicScan</h1>
+        <span class="subtitle">Portabel · 100 % Lokal · Originale bleiben unberührt</span>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="dashboard" role="tab">Dashboard</button>
+      <button class="tab" data-tab="search" role="tab">Suche</button>
+      <button class="tab" data-tab="review" role="tab">
+        Review <span id="badge-review" class="badge badge-warn">0</span>
+      </button>
+      <button class="tab" data-tab="settings" role="tab">Einstellungen</button>
+    </nav>
+
+    <div class="status-pills">
+      <span id="strata-pill" class="pill pill-neutral" title="Lokales OpenAI-kompatibles API-Interface">KI-API: prüfe…</span>
+      <span class="pill pill-offline" title="Keine Internetkommunikation">Offline-Modus</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- ==================== DASHBOARD ==================== -->
+    <section id="tab-dashboard" class="tab-panel active">
+      <div class="card hero-card">
+        <div class="hero-header">
+          <div>
+            <h2 id="worker-state-title">Bereit</h2>
+            <p id="worker-phase" class="muted">Konfiguriere Quell- und Zielordner und starte den Scan.</p>
+          </div>
+          <div class="action-row">
+            <button id="btn-start" class="btn btn-primary">Scan starten</button>
+            <button id="btn-pause" class="btn btn-warn" disabled>Pausieren</button>
+            <button id="btn-resume" class="btn btn-good hidden">Fortsetzen</button>
+            <button id="btn-cancel" class="btn btn-danger hidden">Abbrechen</button>
+            <button id="btn-rescan" class="btn btn-secondary" title="Liest neue/geänderte Dateien im Quellordner ein und entfernt nicht mehr vorhandene Einträge aus dem Index">Input-Ordner neu einlesen</button>
+            <button id="btn-copy-pending" class="btn btn-accent">Ausstehende Kopien anlegen</button>
+          </div>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-bar">
+            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="progress-percent">0 %</span>
+            <span id="progress-speed">0 Bilder/Min.</span>
+            <span id="progress-eta">Restzeit: –</span>
+          </div>
+        </div>
+
+        <div id="worker-error" class="alert alert-error hidden"></div>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <span class="stat-label">Gesamt indiziert</span>
+          <strong id="stat-total" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card stat-good">
+          <span class="stat-label">Wichtig</span>
+          <strong id="stat-wichtig" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card stat-muted">
+          <span class="stat-label">Unwichtig</span>
+          <strong id="stat-unwichtig" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card stat-warn">
+          <span class="stat-label">Review / Unklar</span>
+          <strong id="stat-review" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card stat-info">
+          <span class="stat-label">Kopien erstellt</span>
+          <strong id="stat-copied" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Duplikate überspr.</span>
+          <strong id="stat-duplicates" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card stat-err">
+          <span class="stat-label">Fehler</span>
+          <strong id="stat-errors" class="stat-value">0</strong>
+        </div>
+      </div>
+
+      <div class="dashboard-bottom">
+        <div class="card live-card">
+          <h3>Aktuelles Bild</h3>
+          <div id="live-empty" class="empty-state">Noch kein Bild in Bearbeitung.</div>
+          <div id="live-preview" class="live-preview hidden">
+            <img id="live-img" alt="Aktuelles Bild" />
+            <div class="live-info">
+              <div class="live-title-row">
+                <strong id="live-filename">–</strong>
+                <span id="live-cat-badge" class="badge">–</span>
+              </div>
+              <p id="live-relpath" class="muted mono small"></p>
+              <p id="live-reason" class="live-reason"></p>
+              <p id="live-confidence" class="small muted"></p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card tools-card">
+          <h3>Werkzeuge &amp; Report</h3>
+          <p class="muted small">
+            Alle Originaldateien bleiben unverändert. Der Status wird lokal in <code>data/picscan.db</code> gespeichert,
+            sodass du jederzeit pausieren und später fortsetzen kannst.
+          </p>
+          <div class="tool-buttons">
+            <button id="btn-catalog-output" class="btn btn-accent" title="Scannt Bilder direkt im Zielordner (Output), erzeugt fehlende KI-Schlagworte/Beschreibungen für die Suche und bettet XMP-Tags ein — ohne Kopieren">Output-Ordner katalogisieren</button>
+            <button id="btn-rescan-force" class="btn btn-secondary">Input neu einlesen &amp; alle neu analysieren</button>
+            <button id="btn-retry-review" class="btn btn-warn">Review-Bilder neu analysieren</button>
+            <button id="btn-retry-errors" class="btn btn-secondary">Fehlerhafte erneut prüfen</button>
+            <a href="/api/export/csv" class="btn btn-secondary">Report als CSV</a>
+            <a href="/api/export/json" class="btn btn-secondary">Report als JSON</a>
+            <button id="btn-reset-db" class="btn btn-danger-outline">Index zurücksetzen</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SUCHE ==================== -->
+    <section id="tab-search" class="tab-panel">
+      <div class="card search-bar-card">
+        <div class="search-controls">
+          <input type="search" id="search-input" placeholder="Volltext- &amp; Schlagwortsuche (z. B. strand hund 2024, urlaub, geburtstag)…" />
+          <select id="search-category">
+            <option value="all">Alle Kategorien</option>
+            <option value="wichtig">Wichtig</option>
+            <option value="unwichtig">Unwichtig</option>
+            <option value="review">Review</option>
+          </select>
+          <select id="search-year">
+            <option value="">Alle Jahre</option>
+          </select>
+          <button id="btn-search-go" class="btn btn-primary">Suchen</button>
+          <button id="btn-search-clear" class="btn btn-secondary">Zurücksetzen</button>
+        </div>
+
+        <div id="search-tag-cloud" class="tag-cloud"></div>
+        <div id="search-summary" class="small muted" style="margin-top: 8px;"></div>
+      </div>
+
+      <div class="search-layout">
+        <div id="search-grid" class="search-grid">
+          <div class="empty-state">Noch keine Bilder durchsucht.</div>
+        </div>
+
+        <div id="search-inspector" class="card search-inspector hidden">
+          <div class="inspector-header">
+            <strong id="insp-filename" class="mono">–</strong>
+            <button id="btn-insp-close" class="btn btn-secondary small-chip">✕</button>
+          </div>
+          <div class="detail-image-wrap" style="max-height: 300px;">
+            <img id="insp-img" alt="Vorschau" />
+          </div>
+          <div class="inspector-actions">
+            <button id="btn-insp-reveal" class="btn btn-secondary">Im Explorer anzeigen</button>
+            <span id="insp-xmp-badge" class="badge">XMP</span>
+          </div>
+          <label class="field">
+            <span>Schlagworte (kommagetrennt)</span>
+            <input type="text" id="insp-keywords" placeholder="z. B. Urlaub, Strand, Familie" />
+          </label>
+          <label class="field">
+            <span>Beschreibung</span>
+            <textarea id="insp-description" rows="3"></textarea>
+          </label>
+          <div class="inspector-footer">
+            <button id="btn-insp-save" class="btn btn-primary">Tags in DB &amp; Kopie speichern</button>
+          </div>
+          <p id="insp-meta" class="small muted" style="margin-top: 10px;"></p>
+          <p id="insp-path" class="mono small muted" style="word-break: break-all;"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== REVIEW ==================== -->
+    <section id="tab-review" class="tab-panel">
+      <div class="review-toolbar card">
+        <div class="filter-pills" id="review-filters">
+          <button class="chip active" data-filter="review">Zur Prüfung</button>
+          <button class="chip" data-filter="low_confidence">Niedrige Konfidenz</button>
+          <button class="chip" data-filter="wichtig">Wichtig</button>
+          <button class="chip" data-filter="unwichtig">Unwichtig</button>
+          <button class="chip" data-filter="duplicate">Duplikate</button>
+          <button class="chip" data-filter="error">Fehler</button>
+          <button class="chip" data-filter="all">Alle</button>
+        </div>
+        <div class="search-box">
+          <input type="search" id="review-search" placeholder="Suche nach Dateiname, Begründung, Tag…" />
+          <button id="btn-refresh-review" class="btn btn-secondary">Aktualisieren</button>
+        </div>
+      </div>
+
+      <div class="review-layout">
+        <div class="review-list card" id="review-list">
+          <div class="empty-state">Keine Bilder in dieser Ansicht.</div>
+        </div>
+
+        <div class="review-detail card" id="review-detail">
+          <div id="detail-empty" class="empty-state">
+            Wähle links ein Bild aus, um es zu prüfen und zuzuordnen.<br />
+            <span class="small muted">Tastatur: <strong>1</strong> = Wichtig · <strong>2</strong> = Unwichtig · <strong>3</strong> = Review · <strong>S</strong> = Überspringen · <strong>← / →</strong> = Blättern</span>
+          </div>
+
+          <div id="detail-content" class="hidden">
+            <div class="detail-image-wrap">
+              <img id="detail-img" alt="Vorschau" />
+            </div>
+
+            <div class="detail-actions">
+              <button class="btn btn-good" data-decide="wichtig">1 · Wichtig</button>
+              <button class="btn btn-muted-solid" data-decide="unwichtig">2 · Unwichtig</button>
+              <button class="btn btn-warn" data-decide="review">3 · Review-Ordner</button>
+              <button class="btn btn-secondary" data-decide="skip">S · Überspringen</button>
+            </div>
+
+            <div class="detail-meta">
+              <div class="meta-row">
+                <span class="meta-label">Datei</span>
+                <span id="detail-filename" class="mono"></span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">KI-Bewertung</span>
+                <span id="detail-ai-info"></span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Schlagworte</span>
+                <span id="detail-keywords" class="tag-list-inline"></span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Beschreibung</span>
+                <span id="detail-description"></span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Begründung</span>
+                <span id="detail-reason"></span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">EXIF &amp; Metadaten</span>
+                <span id="detail-exif" class="small muted"></span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Original (unverändert)</span>
+                <span id="detail-source" class="mono small muted"></span>
+              </div>
+              <div class="meta-row">
+                <span class="meta-label">Zielkopie</span>
+                <span id="detail-target" class="mono small"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== EINSTELLUNGEN ==================== -->
+    <section id="tab-settings" class="tab-panel">
+      <form id="settings-form" class="settings-grid">
+        <div class="card">
+          <h3>1. Ordner (Quelle &amp; Ziel)</h3>
+          <p class="muted small">Der Quellordner (inkl. aller Unterordner) wird ausschließlich lesend geöffnet.</p>
+
+          <label class="field">
+            <span>Quellordner</span>
+            <div class="input-with-btn">
+              <input type="text" id="cfg-source-dir" placeholder="z. B. D:\Fotos\Unsortiert" />
+              <button type="button" class="btn btn-secondary" data-pick="cfg-source-dir">Ordner wählen…</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>Zielordner (für Kopien)</span>
+            <div class="input-with-btn">
+              <input type="text" id="cfg-target-dir" placeholder="z. B. D:\Fotos\Sortiert" />
+              <button type="button" class="btn btn-secondary" data-pick="cfg-target-dir">Ordner wählen…</button>
+            </div>
+          </label>
+
+          <div class="field-row-3">
+            <label class="field">
+              <span>Ordnername „Wichtig“</span>
+              <input type="text" id="cfg-cat-wichtig" />
+            </label>
+            <label class="field">
+              <span>Ordnername „Unwichtig“</span>
+              <input type="text" id="cfg-cat-unwichtig" />
+            </label>
+            <label class="field">
+              <span>Ordnername „Review“</span>
+              <input type="text" id="cfg-cat-review" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>2. Lokales OpenAI-kompatibles API-Interface</h3>
+          <p class="muted small">
+            Unterstützt jedes lokale OpenAI-kompatible Interface (z. B. <code>LocalAI</code>, <code>llama.cpp</code>, <code>Ollama</code>, <code>LM Studio</code>) ausschließlich über lokale Adressen (<code>127.0.0.1</code> / <code>localhost</code>).
+          </p>
+
+          <label class="field">
+            <span>OpenAI-kompatible API-URL</span>
+            <div class="input-with-btn">
+              <input type="text" id="cfg-strata-url" placeholder="http://127.0.0.1:8080/v1" />
+              <button type="button" id="btn-load-models" class="btn btn-secondary">Modelle laden</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>API-Key (optional, falls vom lokalen Server verlangt)</span>
+            <input type="password" id="cfg-strata-api-key" placeholder="Optional — leer lassen oder lokalen API-Key eintragen" autocomplete="off" />
+          </label>
+
+          <label class="field">
+            <span>Verfügbare Modelle</span>
+            <select id="cfg-model-select">
+              <option value="">(Automatisch erstes verfügbares Modell wählen)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Oder Modell-ID manuell eingeben</span>
+            <input type="text" id="cfg-model-manual" placeholder="z. B. gemma4:12b oder qwen3.5-9b" />
+          </label>
+
+          <div id="strata-test-result" class="small muted"></div>
+        </div>
+
+        <div class="card full-width">
+          <h3>3. Ablageordner-Pattern &amp; Namensschema</h3>
+          <p class="muted small">
+            Platzhalter: <code>{category}</code>, <code>{subcategory}</code>, <code>{year}</code>, <code>{month}</code>,
+            <code>{day}</code>, <code>{date}</code>, <code>{time}</code>, <code>{tag}</code>, <code>{orig}</code>,
+            <code>{seq}</code>, <code>{camera}</code>, <code>{ext}</code>
+          </p>
+
+          <div class="field-row-2">
+            <label class="field">
+              <span>Ordner-Pattern (Standard: nach Jahren)</span>
+              <input type="text" id="cfg-folder-pattern" />
+              <div class="preset-chips">
+                <button type="button" class="chip small-chip" data-folder-preset="{category}/{year}">{category}/{year}</button>
+                <button type="button" class="chip small-chip" data-folder-preset="{category}/{year}/{month}">{category}/{year}/{month}</button>
+                <button type="button" class="chip small-chip" data-folder-preset="{year}/{category}">{year}/{category}</button>
+                <button type="button" class="chip small-chip" data-folder-preset="{category}/{subcategory}/{year}">{category}/{subcategory}/{year}</button>
+              </div>
+            </label>
+
+            <label class="field">
+              <span>Dateinamen-Pattern</span>
+              <input type="text" id="cfg-filename-pattern" />
+              <div class="preset-chips">
+                <button type="button" class="chip small-chip" data-file-preset="{date}_{category}_{tag}_{orig}.{ext}">Datum + Tag + Original</button>
+                <button type="button" class="chip small-chip" data-file-preset="{date}_{time}_{tag}_{seq}.{ext}">Datum + Zeit + Tag + Nr.</button>
+                <button type="button" class="chip small-chip" data-file-preset="{year}-{month}-{day}_{orig}.{ext}">Datum + Original</button>
+              </div>
+            </label>
+          </div>
+
+          <div class="preview-box">
+            <div><span class="badge badge-good">Wichtig</span> <code id="preview-wichtig">–</code></div>
+            <div><span class="badge badge-muted">Unwichtig</span> <code id="preview-unwichtig">–</code></div>
+            <div><span class="badge badge-warn">Review</span> <code id="preview-review">–</code></div>
+          </div>
+        </div>
+
+        <div class="card full-width">
+          <h3>4. Analyse- &amp; Sortierparameter</h3>
+
+          <div class="field-row-3">
+            <label class="field">
+              <span>Kopier-Modus</span>
+              <select id="cfg-copy-mode">
+                <option value="direct">Direkt beim Scannen kopieren</option>
+                <option value="dry_run">Dry-Run (erst prüfen, dann kopieren)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Konfidenz-Schwellwert (<strong id="val-threshold">0.75</strong>)</span>
+              <input type="range" id="cfg-threshold" min="0.50" max="0.95" step="0.05" />
+              <span class="small muted">Unter diesem Wert landen Bilder im Review.</span>
+            </label>
+
+            <label class="field">
+              <span>Bildgröße für KI-Analyse</span>
+              <select id="cfg-max-dim">
+                <option value="768">768 px (sehr schnell, wenig VRAM)</option>
+                <option value="1024">1024 px (Standard, ausgewogen)</option>
+                <option value="1280">1280 px (höhere Detailerkennung)</option>
+                <option value="1536">1536 px (maximale OCR-Schärfe)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="checkbox-grid">
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-copy-review" />
+              <span>Unklare Bilder zusätzlich in den <strong>Review-Ordner</strong> kopieren</span>
+            </label>
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-skip-duplicates" />
+              <span>Identische Duplikate (SHA-256) automatisch überspringen</span>
+            </label>
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-use-metadata" />
+              <span>EXIF- &amp; Datei-Metadaten als Zusatzhinweise an das KI-Modell übergeben</span>
+            </label>
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-auto-screenshots" />
+              <span>Eindeutige Screenshots (Name/Ordner + kein Kamera-EXIF) ohne KI als „Unwichtig“ einstufen</span>
+            </label>
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-embed-metadata" />
+              <span>KI-Schlagworte &amp; Beschreibung in Bildkopien einbetten (XMP / IPTC / Windows-Markierungen) <span id="exiftool-status-badge" class="badge">prüfe…</span></span>
+            </label>
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-include-cat-kw" />
+              <span>Kategorie (z. B. „Wichtig“) zusätzlich als Schlagwort speichern</span>
+            </label>
+          </div>
+
+          <div class="field-row-2">
+            <label class="field">
+              <span>Beispiele für „Unwichtig“ — werden gezielt aussortiert</span>
+              <textarea id="cfg-unimportant-examples" rows="3"></textarea>
+            </label>
+            <label class="field">
+              <span>Beispiele für „Wichtig“ — Standard für alles Übrige</span>
+              <textarea id="cfg-important-examples" rows="3"></textarea>
+            </label>
+          </div>
+
+          <div class="form-footer">
+            <button type="submit" class="btn btn-primary">Einstellungen speichern</button>
+          </div>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>
