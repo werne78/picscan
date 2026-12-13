@@ -25,9 +25,6 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="dashboard" role="tab">Dashboard</button>
       <button class="tab" data-tab="search" role="tab">Suche</button>
-      <button class="tab" data-tab="review" role="tab">
-        Review <span id="badge-review" class="badge badge-warn">0</span>
-      </button>
       <button class="tab" data-tab="settings" role="tab">Einstellungen</button>
     </nav>
 
@@ -46,15 +43,23 @@
         <div class="hero-header">
           <div>
             <h2 id="worker-state-title">Bereit</h2>
-            <p id="worker-phase" class="muted">Konfiguriere Quell- und Zielordner und starte den Scan.</p>
+            <p id="worker-phase" class="muted">Wähle deinen Eingangsordner und starte den Scan.</p>
           </div>
           <div class="action-row">
             <button id="btn-start" class="btn btn-primary">Scan starten</button>
             <button id="btn-pause" class="btn btn-warn" disabled>Pausieren</button>
             <button id="btn-resume" class="btn btn-good hidden">Fortsetzen</button>
             <button id="btn-cancel" class="btn btn-danger hidden">Abbrechen</button>
-            <button id="btn-rescan" class="btn btn-secondary" title="Liest neue/geänderte Dateien im Quellordner ein und entfernt nicht mehr vorhandene Einträge aus dem Index">Input-Ordner neu einlesen</button>
             <button id="btn-copy-pending" class="btn btn-accent">Ausstehende Kopien anlegen</button>
+          </div>
+        </div>
+
+        <div class="source-bar">
+          <label for="dash-source-dir" class="source-bar-label">Eingangsordner (Quelle, nur lesend)</label>
+          <div class="input-with-btn">
+            <input type="text" id="dash-source-dir" placeholder="z. B. D:\Fotos\Unsortiert" />
+            <button type="button" id="btn-dash-pick-source" class="btn btn-secondary">Ordner wählen…</button>
+            <button type="button" id="btn-rescan" class="btn btn-secondary" title="Liest neue/geänderte Dateien im Eingangsordner ein und entfernt nicht mehr vorhandene Einträge aus dem Index">Neu einlesen</button>
           </div>
         </div>
 
@@ -85,9 +90,14 @@
           <span class="stat-label">Unwichtig</span>
           <strong id="stat-unwichtig" class="stat-value">0</strong>
         </div>
-        <div class="stat-card stat-warn">
+        <div id="card-stat-review" class="stat-card stat-warn" title="Klicken, um Bilder zur Prüfung zu öffnen">
           <span class="stat-label">Review / Unklar</span>
           <strong id="stat-review" class="stat-value">0</strong>
+          <span id="stat-review-hint" class="stat-hint hidden">Klicken zum Prüfen →</span>
+        </div>
+        <div class="stat-card stat-info">
+          <span class="stat-label">Videos</span>
+          <strong id="stat-videos" class="stat-value">0</strong>
         </div>
         <div class="stat-card stat-info">
           <span class="stat-label">Kopien erstellt</span>
@@ -150,6 +160,7 @@
             <option value="wichtig">Wichtig</option>
             <option value="unwichtig">Unwichtig</option>
             <option value="review">Review</option>
+            <option value="video">Video</option>
           </select>
           <select id="search-year">
             <option value="">Alle Jahre</option>
@@ -163,8 +174,11 @@
       </div>
 
       <div class="search-layout">
-        <div id="search-grid" class="search-grid">
-          <div class="empty-state">Noch keine Bilder durchsucht.</div>
+        <div>
+          <div id="search-grid" class="search-grid">
+            <div class="empty-state">Gib einen Suchbegriff ein oder wähle einen Filter, um Ergebnisse anzuzeigen.</div>
+          </div>
+          <div id="search-load-sentinel" class="search-sentinel muted small hidden"></div>
         </div>
 
         <div id="search-inspector" class="card search-inspector hidden">
@@ -200,6 +214,7 @@
     <section id="tab-review" class="tab-panel">
       <div class="review-toolbar card">
         <div class="filter-pills" id="review-filters">
+          <button type="button" id="btn-review-back" class="btn btn-secondary small-chip">← Dashboard</button>
           <button class="chip active" data-filter="review">Zur Prüfung</button>
           <button class="chip" data-filter="low_confidence">Niedrige Konfidenz</button>
           <button class="chip" data-filter="wichtig">Wichtig</button>
@@ -292,10 +307,18 @@
           </label>
 
           <label class="field">
-            <span>Zielordner (für Kopien)</span>
+            <span>Zielordner (für Bild-Kopien)</span>
             <div class="input-with-btn">
               <input type="text" id="cfg-target-dir" placeholder="z. B. D:\Fotos\Sortiert" />
               <button type="button" class="btn btn-secondary" data-pick="cfg-target-dir">Ordner wählen…</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>Separater Zielordner für Videos (leer = Zielordner\Videos)</span>
+            <div class="input-with-btn">
+              <input type="text" id="cfg-video-target-dir" placeholder="z. B. D:\Videos\Sortiert" />
+              <button type="button" class="btn btn-secondary" data-pick="cfg-video-target-dir">Ordner wählen…</button>
             </div>
           </label>
 
@@ -380,10 +403,33 @@
             </label>
           </div>
 
+          <div class="field-row-2" style="margin-top: 12px;">
+            <label class="field">
+              <span>Video-Ordner-Pattern (ohne Wichtig/Unwichtig-Ebene)</span>
+              <input type="text" id="cfg-video-folder-pattern" placeholder="{year}" />
+              <div class="preset-chips">
+                <button type="button" class="chip small-chip" data-video-folder-preset="{year}">{year}</button>
+                <button type="button" class="chip small-chip" data-video-folder-preset="{year}/{month}">{year}/{month}</button>
+                <button type="button" class="chip small-chip" data-video-folder-preset="">(Flach ohne Unterordner)</button>
+              </div>
+            </label>
+
+            <label class="field">
+              <span>Video-Dateinamen-Pattern</span>
+              <input type="text" id="cfg-video-filename-pattern" placeholder="{date}_{orig}.{ext}" />
+              <div class="preset-chips">
+                <button type="button" class="chip small-chip" data-video-file-preset="{date}_{orig}.{ext}">Datum + Original</button>
+                <button type="button" class="chip small-chip" data-video-file-preset="{date}_{time}_{orig}.{ext}">Datum + Zeit + Original</button>
+                <button type="button" class="chip small-chip" data-video-file-preset="{orig}.{ext}">Originalname</button>
+              </div>
+            </label>
+          </div>
+
           <div class="preview-box">
             <div><span class="badge badge-good">Wichtig</span> <code id="preview-wichtig">–</code></div>
             <div><span class="badge badge-muted">Unwichtig</span> <code id="preview-unwichtig">–</code></div>
             <div><span class="badge badge-warn">Review</span> <code id="preview-review">–</code></div>
+            <div><span class="badge badge-info">Video</span> <code id="preview-video">–</code></div>
           </div>
         </div>
 
@@ -440,6 +486,10 @@
             <label class="checkbox-item">
               <input type="checkbox" id="cfg-include-cat-kw" />
               <span>Kategorie (z. B. „Wichtig“) zusätzlich als Schlagwort speichern</span>
+            </label>
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-include-videos" />
+              <span>Videos beim Transfer mit einbeziehen (separater Zielordner, Kategorie „Video“, ohne KI/Schlagworte)</span>
             </label>
           </div>
 

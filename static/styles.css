@@ -139,6 +139,20 @@ code, .mono {
 
 .action-row { display: flex; gap: 8px; flex-wrap: wrap; }
 
+.source-bar {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.source-bar-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -225,6 +239,22 @@ code, .mono {
 .stat-info .stat-value { color: #38bdf8; }
 .stat-err .stat-value { color: #f87171; }
 .stat-muted .stat-value { color: #cbd5e1; }
+.stat-card.clickable {
+  cursor: pointer;
+  border-color: rgba(245, 158, 11, 0.55);
+  transition: border-color 0.15s ease, transform 0.12s ease, background 0.15s ease;
+}
+.stat-card.clickable:hover {
+  border-color: var(--warn);
+  background: var(--surface-alt);
+  transform: translateY(-2px);
+}
+.stat-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.74rem;
+  color: #fcd34d;
+}
 
 .dashboard-bottom {
   display: grid;
@@ -270,6 +300,7 @@ code, .mono {
 }
 .badge-good { background: rgba(34, 197, 94, 0.2); color: #86efac; }
 .badge-warn { background: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+.badge-info { background: rgba(14, 165, 233, 0.22); color: #7dd3fc; }
 .badge-muted { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
 .badge-err { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
 
@@ -535,6 +566,13 @@ input:focus, select:focus, textarea:focus {
   grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
   gap: 12px;
 }
+.search-grid .empty-state {
+  grid-column: 1 / -1;
+}
+.search-sentinel {
+  text-align: center;
+  padding: 18px 8px;
+}
 
 .photo-card {
   background: var(--surface);
@@ -553,6 +591,19 @@ input:focus, select:focus, textarea:focus {
   height: 155px;
   object-fit: cover;
   background: #0b0e13;
+}
+.video-thumb-placeholder {
+  width: 100%;
+  height: 155px;
+  background: linear-gradient(135deg, #111827, #1e293b);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #7dd3fc;
+  font-weight: 700;
+  font-size: 0.9rem;
 }
 .photo-card-body {
   padding: 10px;

@@ -9,6 +9,10 @@ let selectedIndex = -1;
 let activeFilter = "review";
 let eventSource = null;
 let searchItems = [];
+let searchTotal = 0;
+let searchLoading = false;
+const SEARCH_PAGE_SIZE = 60;
+let searchTotals = { images: 0, videos: 0 };
 let activeSearchTag = "";
 let inspectedItem = null;
 
@@ -57,6 +61,7 @@ function formatEta(seconds) {
 function badgeClass(cat) {
   if (cat === "wichtig") return "badge-good";
   if (cat === "unwichtig") return "badge-muted";
+  if (cat === "video") return "badge-info";
   if (cat === "review" || cat === "unklar") return "badge-warn";
   return "badge-err";
 }
@@ -64,25 +69,51 @@ function badgeClass(cat) {
 function catLabel(cat) {
   if (cat === "wichtig") return "Wichtig";
   if (cat === "unwichtig") return "Unwichtig";
+  if (cat === "video") return "Video";
   if (cat === "review" || cat === "unklar") return "Review";
   return cat || "Offen";
 }
 
-// --- Tabs ---
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    $(`tab-${btn.dataset.tab}`).classList.add("active");
-    if (btn.dataset.tab === "review") {
-      loadReviewList();
-    } else if (btn.dataset.tab === "search") {
-      loadSearchFacets();
-      runSearch();
-    }
+// --- Tabs & Ansichtswechsel ---
+function switchView(viewName) {
+  document.querySelectorAll(".tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === viewName);
   });
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+  $(`tab-${viewName}`).classList.add("active");
+  if (viewName === "review") {
+    loadReviewList();
+  } else if (viewName === "search") {
+    loadSearchFacets();
+    runSearch();
+  }
+}
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => switchView(btn.dataset.tab));
 });
+
+$("card-stat-review").addEventListener("click", () => {
+  const count = Number($("stat-review").textContent || "0");
+  if (count <= 0) return;
+  activeFilter = "review";
+  selectedIndex = 0;
+  document.querySelectorAll("#review-filters .chip").forEach((c) => {
+    c.classList.toggle("active", c.dataset.filter === "review");
+  });
+  switchView("review");
+});
+
+$("btn-review-back").addEventListener("click", () => switchView("dashboard"));
+
+function updateReviewCardState(reviewCount) {
+  const count = Number(reviewCount || 0);
+  $("stat-review").textContent = count;
+  const card = $("card-stat-review");
+  const hint = $("stat-review-hint");
+  if (card) card.classList.toggle("clickable", count > 0);
+  if (hint) hint.classList.toggle("hidden", count <= 0);
+}
 
 // --- Dashboard & SSE ---
 function renderStatus(snap) {
@@ -90,11 +121,11 @@ function renderStatus(snap) {
   $("stat-total").textContent = stats.total ?? 0;
   $("stat-wichtig").textContent = stats.wichtig ?? 0;
   $("stat-unwichtig").textContent = stats.unwichtig ?? 0;
-  $("stat-review").textContent = stats.review ?? 0;
+  updateReviewCardState(stats.review ?? 0);
+  if ($("stat-videos")) $("stat-videos").textContent = stats.videos ?? 0;
   $("stat-copied").textContent = stats.copied ?? 0;
   $("stat-duplicates").textContent = stats.duplicates ?? 0;
   $("stat-errors").textContent = stats.errors ?? 0;
-  $("badge-review").textContent = stats.review ?? 0;
 
   const stateLabels = {
     idle: "Bereit",
@@ -124,6 +155,8 @@ function renderStatus(snap) {
 
   $("btn-start").classList.toggle("hidden", running || paused || (!running && !paused && hasPending));
   $("btn-rescan").disabled = running || paused;
+  $("btn-dash-pick-source").disabled = running || paused;
+  $("dash-source-dir").disabled = running || paused;
   $("btn-pause").disabled = !running;
   $("btn-pause").classList.toggle("hidden", paused);
 
@@ -190,15 +223,75 @@ $("btn-start").addEventListener("click", async () => {
   }
 });
 
+async function applySourceDirAndRescan(newPath) {
+  const cleaned = (newPath || "").trim();
+  if (!cleaned) {
+    showToast("Bitte einen gültigen Eingangsordner angeben.", true);
+    return;
+  }
+  $("dash-source-dir").value = cleaned;
+  $("cfg-source-dir").value = cleaned;
+
+  const payload = { ...(currentConfig || {}), source_dir: cleaned };
+  const saved = await api("/api/config", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+  currentConfig = saved.config;
+
+  showToast("Eingangsordner gespeichert — lese Inhalt ein und indiziere…");
+  const res = await api("/api/run/rescan", {
+    method: "POST",
+    body: JSON.stringify({ force_reanalyze: false }),
+  });
+  renderStatus(res.status);
+  showToast(
+    `Eingangsordner eingelesen: ${res.result.found} Bilder (${res.result.new} neu, ${res.result.removed} entfernt).`
+  );
+}
+
+$("btn-dash-pick-source").addEventListener("click", async () => {
+  try {
+    const data = await api("/api/pick-folder", {
+      method: "POST",
+      body: JSON.stringify({
+        title: "Eingangsordner (Quelle) wählen",
+        initial_dir: $("dash-source-dir").value.trim(),
+      }),
+    });
+    if (data.path) {
+      await applySourceDirAndRescan(data.path);
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$("dash-source-dir").addEventListener("keydown", async (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    try {
+      await applySourceDirAndRescan($("dash-source-dir").value);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+});
+
 $("btn-rescan").addEventListener("click", async () => {
   try {
+    const dashVal = $("dash-source-dir").value.trim();
+    if (dashVal && (!currentConfig || dashVal !== currentConfig.source_dir)) {
+      await applySourceDirAndRescan(dashVal);
+      return;
+    }
     const res = await api("/api/run/rescan", {
       method: "POST",
       body: JSON.stringify({ force_reanalyze: false }),
     });
     renderStatus(res.status);
     showToast(
-      `Input-Ordner eingelesen: ${res.result.found} Bilder (${res.result.new} neu, ${res.result.removed} entfernt).`
+      `Eingangsordner eingelesen: ${res.result.found} Bilder (${res.result.new} neu, ${res.result.removed} entfernt).`
     );
   } catch (err) {
     showToast(err.message, true);
@@ -421,7 +514,7 @@ async function decideCurrent(category) {
       renderReviewList();
       selectReviewIndex(selectedIndex);
     }
-    $("badge-review").textContent = res.stats.review ?? 0;
+    updateReviewCardState(res.stats.review ?? 0);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -470,7 +563,9 @@ async function loadConfig() {
   const c = currentConfig;
 
   $("cfg-source-dir").value = c.source_dir || "";
+  $("dash-source-dir").value = c.source_dir || "";
   $("cfg-target-dir").value = c.target_dir || "";
+  $("cfg-video-target-dir").value = c.video_target_dir || "";
   $("cfg-cat-wichtig").value = c.category_names?.wichtig || "Wichtig";
   $("cfg-cat-unwichtig").value = c.category_names?.unwichtig || "Unwichtig";
   $("cfg-cat-review").value = c.category_names?.review || "Review";
@@ -481,6 +576,8 @@ async function loadConfig() {
 
   $("cfg-folder-pattern").value = c.folder_pattern || "{category}/{year}";
   $("cfg-filename-pattern").value = c.filename_pattern || "{date}_{category}_{tag}_{orig}.{ext}";
+  $("cfg-video-folder-pattern").value = c.video_folder_pattern ?? "{year}";
+  $("cfg-video-filename-pattern").value = c.video_filename_pattern || "{date}_{orig}.{ext}";
 
   $("cfg-copy-mode").value = c.copy_mode || "direct";
   $("cfg-threshold").value = c.confidence_threshold ?? 0.75;
@@ -493,6 +590,7 @@ async function loadConfig() {
   $("cfg-auto-screenshots").checked = Boolean(c.auto_classify_obvious_screenshots);
   $("cfg-embed-metadata").checked = c.embed_metadata_in_copies !== false;
   $("cfg-include-cat-kw").checked = c.include_category_as_keyword !== false;
+  $("cfg-include-videos").checked = c.include_videos !== false;
 
   const etBadge = $("exiftool-status-badge");
   if (etBadge && data.exiftool) {
@@ -517,6 +615,7 @@ function renderPreviews(previews) {
   $("preview-wichtig").textContent = previews.wichtig || "–";
   $("preview-unwichtig").textContent = previews.unwichtig || "–";
   $("preview-review").textContent = previews.review || "–";
+  if ($("preview-video")) $("preview-video").textContent = previews.video || "–";
 }
 
 async function updateLivePreview() {
@@ -526,6 +625,8 @@ async function updateLivePreview() {
       body: JSON.stringify({
         folder_pattern: $("cfg-folder-pattern").value,
         filename_pattern: $("cfg-filename-pattern").value,
+        video_folder_pattern: $("cfg-video-folder-pattern").value,
+        video_filename_pattern: $("cfg-video-filename-pattern").value,
         category_names: {
           wichtig: $("cfg-cat-wichtig").value || "Wichtig",
           unwichtig: $("cfg-cat-unwichtig").value || "Unwichtig",
@@ -586,9 +687,15 @@ $("cfg-threshold").addEventListener("input", (e) => {
   $("val-threshold").textContent = Number(e.target.value).toFixed(2);
 });
 
-["cfg-folder-pattern", "cfg-filename-pattern", "cfg-cat-wichtig", "cfg-cat-unwichtig", "cfg-cat-review"].forEach(
-  (id) => $(id).addEventListener("input", updateLivePreview)
-);
+[
+  "cfg-folder-pattern",
+  "cfg-filename-pattern",
+  "cfg-video-folder-pattern",
+  "cfg-video-filename-pattern",
+  "cfg-cat-wichtig",
+  "cfg-cat-unwichtig",
+  "cfg-cat-review",
+].forEach((id) => $(id).addEventListener("input", updateLivePreview));
 
 document.querySelectorAll("[data-folder-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -604,6 +711,20 @@ document.querySelectorAll("[data-file-preset]").forEach((btn) => {
   });
 });
 
+document.querySelectorAll("[data-video-folder-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    $("cfg-video-folder-pattern").value = btn.dataset.videoFolderPreset;
+    updateLivePreview();
+  });
+});
+
+document.querySelectorAll("[data-video-file-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    $("cfg-video-filename-pattern").value = btn.dataset.videoFilePreset;
+    updateLivePreview();
+  });
+});
+
 document.querySelectorAll("[data-pick]").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const targetInput = $(btn.dataset.pick);
@@ -611,7 +732,12 @@ document.querySelectorAll("[data-pick]").forEach((btn) => {
       const data = await api("/api/pick-folder", {
         method: "POST",
         body: JSON.stringify({
-          title: btn.dataset.pick === "cfg-source-dir" ? "Quellordner wählen" : "Zielordner wählen",
+          title:
+            btn.dataset.pick === "cfg-source-dir"
+              ? "Quellordner wählen"
+              : btn.dataset.pick === "cfg-video-target-dir"
+              ? "Separaten Video-Zielordner wählen"
+              : "Zielordner wählen",
           initial_dir: targetInput.value,
         }),
       });
@@ -628,6 +754,7 @@ $("settings-form").addEventListener("submit", async (e) => {
     ...(currentConfig || {}),
     source_dir: $("cfg-source-dir").value.trim(),
     target_dir: $("cfg-target-dir").value.trim(),
+    video_target_dir: $("cfg-video-target-dir").value.trim(),
     category_names: {
       wichtig: $("cfg-cat-wichtig").value.trim() || "Wichtig",
       unwichtig: $("cfg-cat-unwichtig").value.trim() || "Unwichtig",
@@ -638,6 +765,8 @@ $("settings-form").addEventListener("submit", async (e) => {
     model_name: $("cfg-model-manual").value.trim(),
     folder_pattern: $("cfg-folder-pattern").value.trim() || "{category}/{year}",
     filename_pattern: $("cfg-filename-pattern").value.trim() || "{date}_{category}_{tag}_{orig}.{ext}",
+    video_folder_pattern: $("cfg-video-folder-pattern").value.trim(),
+    video_filename_pattern: $("cfg-video-filename-pattern").value.trim() || "{date}_{orig}.{ext}",
     copy_mode: $("cfg-copy-mode").value,
     confidence_threshold: Number($("cfg-threshold").value),
     analysis_max_dimension: Number($("cfg-max-dim").value),
@@ -647,6 +776,7 @@ $("settings-form").addEventListener("submit", async (e) => {
     auto_classify_obvious_screenshots: $("cfg-auto-screenshots").checked,
     embed_metadata_in_copies: $("cfg-embed-metadata").checked,
     include_category_as_keyword: $("cfg-include-cat-kw").checked,
+    include_videos: $("cfg-include-videos").checked,
     important_examples: $("cfg-important-examples").value.trim(),
     unimportant_examples: $("cfg-unimportant-examples").value.trim(),
   };
@@ -657,6 +787,7 @@ $("settings-form").addEventListener("submit", async (e) => {
       body: JSON.stringify(payload),
     });
     currentConfig = res.config;
+    $("dash-source-dir").value = currentConfig.source_dir || "";
     renderPreviews(res.previews);
     showToast("Einstellungen gespeichert.");
   } catch (err) {
@@ -665,9 +796,38 @@ $("settings-form").addEventListener("submit", async (e) => {
 });
 
 // --- Suche & Tag-Editor ---
+function hasActiveSearchCriteria() {
+  const q = $("search-input").value.trim();
+  const category = $("search-category").value;
+  const year = $("search-year").value;
+  return Boolean(q || (category && category !== "all") || year || activeSearchTag);
+}
+
+function renderSearchEmptyPrompt() {
+  searchItems = [];
+  searchTotal = 0;
+  inspectedItem = null;
+  document.querySelector(".search-layout").classList.remove("with-inspector");
+  $("search-inspector").classList.add("hidden");
+  $("search-load-sentinel").classList.add("hidden");
+
+  const imgCount = searchTotals.images || 0;
+  const vidCount = searchTotals.videos || 0;
+  $("search-summary").textContent = `Archivbestand: ${imgCount} Bilder und ${vidCount} Videos`;
+  $("search-grid").innerHTML =
+    `<div class="empty-state card">` +
+    `<strong>Insgesamt ${imgCount} Bilder und ${vidCount} Videos im Archiv vorhanden.</strong><br /><br />` +
+    `<span class="muted">Nutze das Suchfeld oder wähle eine Kategorie, ein Jahr oder ein Schlagwort aus, um passende Ergebnisse anzuzeigen.</span>` +
+    `</div>`;
+}
+
 async function loadSearchFacets() {
   try {
     const data = await api("/api/search/facets");
+    searchTotals = {
+      images: data.total_images ?? 0,
+      videos: data.total_videos ?? 0,
+    };
     const yearSel = $("search-year");
     const prevYear = yearSel.value;
     yearSel.innerHTML = '<option value="">Alle Jahre</option>';
@@ -689,90 +849,191 @@ async function loadSearchFacets() {
       btn.addEventListener("click", () => {
         activeSearchTag = activeSearchTag === t.tag ? "" : t.tag;
         loadSearchFacets();
-        runSearch();
+        runSearch(true);
       });
       cloud.appendChild(btn);
     });
+
+    if (!hasActiveSearchCriteria()) {
+      renderSearchEmptyPrompt();
+    }
   } catch {}
 }
 
-async function runSearch() {
+function updateSearchSummary() {
+  const tagNote = activeSearchTag ? ` · Tag: „${activeSearchTag}“` : "";
+  const loadedNote = searchTotal > searchItems.length ? ` (${searchItems.length} geladen)` : "";
+  $("search-summary").textContent = `${searchTotal} Treffer insgesamt${loadedNote}${tagNote}`;
+
+  const sentinel = $("search-load-sentinel");
+  if (searchItems.length < searchTotal) {
+    sentinel.textContent = searchLoading ? "Lade weitere Ergebnisse…" : "Nach unten scrollen für weitere Ergebnisse…";
+    sentinel.classList.remove("hidden");
+  } else if (searchTotal > SEARCH_PAGE_SIZE) {
+    sentinel.textContent = `Alle ${searchTotal} Ergebnisse angezeigt.`;
+    sentinel.classList.remove("hidden");
+  } else {
+    sentinel.classList.add("hidden");
+  }
+}
+
+async function runSearch(reset = true) {
+  if (!hasActiveSearchCriteria()) {
+    renderSearchEmptyPrompt();
+    return;
+  }
+  if (searchLoading) return;
+  if (!reset && searchItems.length >= searchTotal) return;
+
+  searchLoading = true;
+  if (reset) {
+    searchItems = [];
+    searchTotal = 0;
+  }
   const q = $("search-input").value.trim();
   const category = $("search-category").value;
   const year = $("search-year").value;
-  const params = new URLSearchParams({ q, category, year, tag: activeSearchTag, limit: "120" });
+  const offset = reset ? 0 : searchItems.length;
+  const params = new URLSearchParams({
+    q,
+    category,
+    year,
+    tag: activeSearchTag,
+    limit: String(SEARCH_PAGE_SIZE),
+    offset: String(offset),
+  });
+
+  if (!reset) {
+    $("search-load-sentinel").textContent = "Lade weitere Ergebnisse…";
+    $("search-load-sentinel").classList.remove("hidden");
+  }
+
   try {
     const data = await api(`/api/search?${params.toString()}`);
-    searchItems = data.items || [];
-    $("search-summary").textContent = `${data.total} Treffer${activeSearchTag ? ` · Tag: „${activeSearchTag}“` : ""}`;
-    renderSearchGrid();
+    const batch = data.items || [];
+    searchTotal = data.total ?? 0;
+    if (reset) {
+      searchItems = batch;
+      renderSearchGrid(false);
+    } else {
+      const startIdx = searchItems.length;
+      searchItems = searchItems.concat(batch);
+      renderSearchGrid(true, startIdx);
+    }
+    updateSearchSummary();
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    searchLoading = false;
+    if (hasActiveSearchCriteria()) updateSearchSummary();
   }
 }
 
-function renderSearchGrid() {
+function buildPhotoCard(item) {
+  const card = document.createElement("div");
+  card.className = `photo-card ${inspectedItem && inspectedItem.id === item.id ? "selected" : ""}`;
+  card.dataset.itemId = String(item.id);
+  card.addEventListener("click", () => openSearchInspector(item));
+
+  let mediaEl;
+  if ((item.final_category || item.ai_category) === "video" && !item.thumbnail_name) {
+    mediaEl = document.createElement("div");
+    mediaEl.className = "video-thumb-placeholder";
+    mediaEl.innerHTML =
+      '<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.8">' +
+      '<rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="17 9 22 6 22 18 17 15"/></svg>' +
+      `<span>VIDEO · ${(item.file_ext || "").toUpperCase()}</span>`;
+  } else {
+    mediaEl = document.createElement("img");
+    mediaEl.loading = "lazy";
+    if (item.thumbnail_name) {
+      mediaEl.src = `/api/thumbnails/${encodeURIComponent(item.thumbnail_name)}`;
+    }
+    mediaEl.alt = item.file_name;
+  }
+
+  const body = document.createElement("div");
+  body.className = "photo-card-body";
+
+  const title = document.createElement("div");
+  title.className = "photo-card-title";
+  title.textContent = item.file_name;
+
+  const metaRow = document.createElement("div");
+  metaRow.className = "review-item-sub";
+  const badge = document.createElement("span");
+  badge.className = `badge ${badgeClass(item.final_category || item.ai_category)}`;
+  badge.textContent = catLabel(item.final_category || item.ai_category);
+  const yr = document.createElement("span");
+  yr.textContent = (item.exif_date || item.mtime_iso || "").slice(0, 10);
+  metaRow.append(badge, yr);
+
+  const tagsDiv = document.createElement("div");
+  tagsDiv.className = "photo-card-tags";
+  parseKeywords(item.ai_keywords)
+    .slice(0, 4)
+    .forEach((kw) => {
+      const t = document.createElement("span");
+      t.className = "mini-tag";
+      t.textContent = kw;
+      tagsDiv.appendChild(t);
+    });
+
+  body.append(title, metaRow, tagsDiv);
+  card.append(mediaEl, body);
+  return card;
+}
+
+function renderSearchGrid(append = false, startIdx = 0) {
   const grid = $("search-grid");
   if (!searchItems.length) {
-    grid.innerHTML = '<div class="empty-state">Keine passenden Bilder gefunden.</div>';
+    grid.innerHTML = '<div class="empty-state card">Keine passenden Bilder oder Videos gefunden.</div>';
     return;
   }
-  grid.innerHTML = "";
-  searchItems.forEach((item) => {
-    const card = document.createElement("div");
-    card.className = `photo-card ${inspectedItem && inspectedItem.id === item.id ? "selected" : ""}`;
-    card.addEventListener("click", () => openSearchInspector(item));
-
-    const img = document.createElement("img");
-    img.loading = "lazy";
-    if (item.thumbnail_name) {
-      img.src = `/api/thumbnails/${encodeURIComponent(item.thumbnail_name)}`;
+  if (!append) {
+    grid.innerHTML = "";
+    searchItems.forEach((item) => grid.appendChild(buildPhotoCard(item)));
+  } else {
+    for (let i = startIdx; i < searchItems.length; i++) {
+      grid.appendChild(buildPhotoCard(searchItems[i]));
     }
-    img.alt = item.file_name;
-
-    const body = document.createElement("div");
-    body.className = "photo-card-body";
-
-    const title = document.createElement("div");
-    title.className = "photo-card-title";
-    title.textContent = item.file_name;
-
-    const metaRow = document.createElement("div");
-    metaRow.className = "review-item-sub";
-    const badge = document.createElement("span");
-    badge.className = `badge ${badgeClass(item.final_category || item.ai_category)}`;
-    badge.textContent = catLabel(item.final_category || item.ai_category);
-    const yr = document.createElement("span");
-    yr.textContent = (item.exif_date || item.mtime_iso || "").slice(0, 10);
-    metaRow.append(badge, yr);
-
-    const tagsDiv = document.createElement("div");
-    tagsDiv.className = "photo-card-tags";
-    parseKeywords(item.ai_keywords)
-      .slice(0, 4)
-      .forEach((kw) => {
-        const t = document.createElement("span");
-        t.className = "mini-tag";
-        t.textContent = kw;
-        tagsDiv.appendChild(t);
-      });
-
-    body.append(title, metaRow, tagsDiv);
-    card.append(img, body);
-    grid.appendChild(card);
-  });
+  }
 }
+
+// Automatisches Nachladen am Seitenende (Infinite Scroll)
+const searchObserver = new IntersectionObserver(
+  (entries) => {
+    if (entries.some((e) => e.isIntersecting) && hasActiveSearchCriteria() && searchItems.length < searchTotal) {
+      runSearch(false);
+    }
+  },
+  { rootMargin: "250px" }
+);
+searchObserver.observe($("search-load-sentinel"));
 
 function openSearchInspector(item) {
   inspectedItem = item;
+  const isVideo = (item.final_category || item.ai_category) === "video";
   document.querySelector(".search-layout").classList.add("with-inspector");
   $("search-inspector").classList.remove("hidden");
   $("insp-filename").textContent = item.file_name;
-  $("insp-img").src = `/api/images/${item.id}/preview`;
-  $("insp-keywords").value = parseKeywords(item.ai_keywords).join(", ");
-  $("insp-description").value = item.ai_description || item.ai_reason || "";
+  const inspImg = $("insp-img");
+  if (isVideo) {
+    inspImg.classList.add("hidden");
+  } else {
+    inspImg.classList.remove("hidden");
+    inspImg.src = `/api/images/${item.id}/preview`;
+  }
+  $("insp-keywords").value = isVideo ? "" : parseKeywords(item.ai_keywords).join(", ");
+  $("insp-keywords").disabled = isVideo;
+  $("insp-description").value = isVideo ? "" : (item.ai_description || item.ai_reason || "");
+  $("insp-description").disabled = isVideo;
+  $("btn-insp-save").disabled = isVideo;
   const xmpBadge = $("insp-xmp-badge");
-  if (item.tags_written) {
+  if (isVideo) {
+    xmpBadge.className = "badge badge-info";
+    xmpBadge.textContent = "Video (ohne Schlagworte)";
+  } else if (item.tags_written) {
     xmpBadge.className = "badge badge-good";
     xmpBadge.textContent = "XMP/IPTC eingebettet";
   } else {
@@ -834,21 +1095,21 @@ $("btn-insp-save").addEventListener("click", async () => {
 let searchDebounce = null;
 $("search-input").addEventListener("input", () => {
   clearTimeout(searchDebounce);
-  searchDebounce = setTimeout(runSearch, 250);
+  searchDebounce = setTimeout(() => runSearch(true), 250);
 });
 $("search-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") runSearch();
+  if (e.key === "Enter") runSearch(true);
 });
-$("search-category").addEventListener("change", runSearch);
-$("search-year").addEventListener("change", runSearch);
-$("btn-search-go").addEventListener("click", runSearch);
+$("search-category").addEventListener("change", () => runSearch(true));
+$("search-year").addEventListener("change", () => runSearch(true));
+$("btn-search-go").addEventListener("click", () => runSearch(true));
 $("btn-search-clear").addEventListener("click", () => {
   $("search-input").value = "";
   $("search-category").value = "all";
   $("search-year").value = "";
   activeSearchTag = "";
   loadSearchFacets();
-  runSearch();
+  renderSearchEmptyPrompt();
 });
 
 // Init
