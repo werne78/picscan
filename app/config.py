@@ -20,7 +20,7 @@ EXIFTOOL_DIR: Path = BASE_DIR / "runtime" / "exiftool"
 
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
-SUPPORTED_EXTENSIONS = {
+SUPPORTED_IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
     ".png",
@@ -33,14 +33,34 @@ SUPPORTED_EXTENSIONS = {
     ".heif",
 }
 
+SUPPORTED_VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mov",
+    ".m4v",
+    ".avi",
+    ".mkv",
+    ".wmv",
+    ".webm",
+    ".3gp",
+    ".mts",
+    ".m2ts",
+    ".mpg",
+    ".mpeg",
+}
+
+SUPPORTED_EXTENSIONS = SUPPORTED_IMAGE_EXTENSIONS
+
 
 class AppConfig(BaseModel):
     source_dir: str = ""
     target_dir: str = ""
+    video_target_dir: str = ""
 
     # Konfigurierbare Ablage- und Namens-Pattern
     folder_pattern: str = "{category}/{year}"
     filename_pattern: str = "{date}_{category}_{tag}_{orig}.{ext}"
+    video_folder_pattern: str = "{year}"
+    video_filename_pattern: str = "{date}_{orig}.{ext}"
     category_names: Dict[str, str] = Field(
         default_factory=lambda: {
             "wichtig": "Wichtig",
@@ -67,6 +87,7 @@ class AppConfig(BaseModel):
     auto_classify_obvious_screenshots: bool = False
     embed_metadata_in_copies: bool = True
     include_category_as_keyword: bool = True
+    include_videos: bool = True
 
     # Editierbare Kategorie-Beispiele für den Prompt (Ausschlussprinzip: Standard = Wichtig)
     important_examples: str = (

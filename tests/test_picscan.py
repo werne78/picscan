@@ -16,7 +16,9 @@ from app.copier import (
     cleanup_previous_target_copy,
     compute_destination_path,
     copy_image_safely,
+    copy_video_safely,
     preview_target_path,
+    preview_video_target_path,
 )
 from app.database import Database
 from app.metadata import extract_image_metadata
@@ -256,6 +258,55 @@ class TestPicScan(unittest.TestCase):
             self.assertTrue(ok, msg)
             # Original bleibt Bit-für-Bit unverändert
             self.assertEqual(hashlib.sha256(orig.read_bytes()).hexdigest(), orig_hash)
+
+    def test_video_discovery_copy_and_search_category(self) -> None:
+        vid = self.src / "Urlaub" / "clip_01.mp4"
+        vid.parent.mkdir(parents=True, exist_ok=True)
+        vid.write_bytes(b"\x00\x00\x00\x18ftypmp42dummyvideodata")
+        vid_hash = hashlib.sha256(vid.read_bytes()).hexdigest()
+
+        vid_out = self.tmp / "videos_out"
+        found = discover_image_files(self.src, target_dir=self.dst, include_videos=True, video_target_dir=vid_out)
+        self.assertEqual([p.name for p in found], ["clip_01.mp4"])
+
+        info = scan_single_file(vid, self.src)
+        info["mtime_iso"] = "2024-08-20 12:00:00"
+        self.assertEqual(info["metadata"]["media_type"], "video")
+
+        cfg = AppConfig(
+            source_dir=str(self.src),
+            target_dir=str(self.dst),
+            video_target_dir=str(vid_out),
+            video_folder_pattern="{year}",
+            video_filename_pattern="{date}_{orig}.{ext}",
+        )
+        copied_vid = copy_video_safely(info, cfg, seq=1)
+        self.assertTrue(copied_vid.is_file())
+        self.assertEqual(copied_vid.parent, (vid_out / "2024").resolve())
+        self.assertNotIn("Wichtig", copied_vid.parts)
+        self.assertEqual(hashlib.sha256(vid.read_bytes()).hexdigest(), vid_hash)
+
+        db = Database(self.tmp / "vid.db")
+        vid_id, _ = db.upsert_scanned_image(info)
+        db.save_analysis(
+            vid_id,
+            ai_category="video",
+            ai_subcategory="Video",
+            ai_confidence=1.0,
+            ai_tag="video",
+            ai_keywords=[],
+            ai_description="",
+            ai_reason="Video automatisch übernommen.",
+            ai_model="video-transfer",
+            final_category="video",
+            status="copied",
+        )
+        hits, total = db.search_images(category="video", year="2024")
+        self.assertEqual(total, 1)
+        self.assertEqual(hits[0]["final_category"], "video")
+        self.assertEqual(hits[0]["ai_keywords"], "[]")
+        self.assertEqual(db.get_stats()["videos"], 1)
+        self.assertEqual(preview_video_target_path(cfg), "2025/2025-08-14_VID_20250814_173210.mp4")
 
 
 if __name__ == "__main__":

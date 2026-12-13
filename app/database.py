@@ -521,7 +521,7 @@ class Database:
                     """
                     SELECT * FROM images
                     WHERE (status IN ('analyzed', 'needs_review') AND target_path = '')
-                      AND final_category IN ('wichtig', 'unwichtig', 'review')
+                      AND final_category IN ('wichtig', 'unwichtig', 'review', 'video')
                     ORDER BY id ASC
                     """
                 ).fetchall()
@@ -530,7 +530,7 @@ class Database:
                     """
                     SELECT * FROM images
                     WHERE status = 'analyzed' AND target_path = ''
-                      AND final_category IN ('wichtig', 'unwichtig')
+                      AND final_category IN ('wichtig', 'unwichtig', 'video')
                     ORDER BY id ASC
                     """
                 ).fetchall()
@@ -607,6 +607,7 @@ class Database:
                     SUM(CASE WHEN final_category = 'wichtig' THEN 1 ELSE 0 END) AS wichtig,
                     SUM(CASE WHEN final_category = 'unwichtig' THEN 1 ELSE 0 END) AS unwichtig,
                     SUM(CASE WHEN status = 'needs_review' OR final_category = 'review' THEN 1 ELSE 0 END) AS review,
+                    SUM(CASE WHEN final_category = 'video' THEN 1 ELSE 0 END) AS videos,
                     SUM(CASE WHEN target_path != '' THEN 1 ELSE 0 END) AS copied,
                     SUM(CASE WHEN status = 'duplicate' THEN 1 ELSE 0 END) AS duplicates,
                     SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped,
@@ -736,7 +737,7 @@ class Database:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT ai_keywords, exif_date, mtime_iso
+                SELECT ai_keywords, exif_date, mtime_iso, final_category
                 FROM images
                 WHERE status != 'duplicate'
                 """
@@ -745,8 +746,14 @@ class Database:
         tag_counts: Dict[str, int] = {}
         tag_display: Dict[str, str] = {}
         year_counts: Dict[str, int] = {}
+        total_images = 0
+        total_videos = 0
 
         for r in rows:
+            if (r["final_category"] or "").lower() == "video":
+                total_videos += 1
+            else:
+                total_images += 1
             dt_str = r["exif_date"] or r["mtime_iso"] or ""
             yr = dt_str[:4]
             if yr.isdigit():
@@ -772,4 +779,9 @@ class Database:
             {"year": yr, "count": cnt}
             for yr, cnt in sorted(year_counts.items(), key=lambda x: x[0], reverse=True)
         ]
-        return {"tags": top_tags, "years": years}
+        return {
+            "tags": top_tags,
+            "years": years,
+            "total_images": total_images,
+            "total_videos": total_videos,
+        }

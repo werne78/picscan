@@ -150,6 +150,94 @@ def preview_target_path(cfg: AppConfig, sample_category: str = "wichtig") -> str
     return "/".join([*segments, safe_filename])
 
 
+def resolve_video_target_root(cfg: AppConfig) -> Path:
+    """Ermittelt den separaten Zielordner für Videos (Fallback: <Zielordner>/Videos)."""
+    if cfg.video_target_dir.strip():
+        return Path(cfg.video_target_dir).resolve()
+    if cfg.target_dir.strip():
+        return (Path(cfg.target_dir).resolve() / "Videos")
+    raise ValueError("Kein Zielordner für Videos konfiguriert.")
+
+
+def preview_video_target_path(cfg: AppConfig) -> str:
+    """Erzeugt einen Beispielpfad für Videos (ohne Wichtig/Unwichtig/Review-Ebene)."""
+    sample_record = {
+        "file_name": "VID_20250814_173210.mp4",
+        "file_ext": "mp4",
+        "exif_date": "2025-08-14 17:32:10",
+        "mtime_iso": "2025-08-14 17:32:10",
+        "ai_subcategory": "Video",
+        "ai_tag": "video",
+        "camera_model": "Unbekannt",
+    }
+    ctx = build_template_context(sample_record, cfg, "video", seq=42)
+    ctx["category"] = "Video"
+    raw_folder = render_pattern(cfg.video_folder_pattern or "", ctx)
+    segments = [
+        _sanitize_segment(seg, "Sonstiges")
+        for seg in re.split(r"[\\/]+", raw_folder)
+        if seg.strip()
+    ]
+    raw_filename = render_pattern(cfg.video_filename_pattern or "{date}_{orig}.{ext}", ctx)
+    safe_filename = _sanitize_segment(raw_filename, "beispiel.mp4")
+    if not safe_filename.lower().endswith(".mp4"):
+        safe_filename = f"{safe_filename}.mp4"
+    return "/".join([*segments, safe_filename])
+
+
+def copy_video_safely(
+    video_record: Dict[str, Any],
+    cfg: AppConfig,
+    seq: int = 1,
+) -> Path:
+    """Legt eine Kopie einer Videodatei im separaten Video-Zielordner an (Original bleibt unberührt)."""
+    source_path = Path(video_record["source_path"]).resolve()
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Originalvideo nicht gefunden: {source_path}")
+
+    target_root = resolve_video_target_root(cfg)
+    target_root.mkdir(parents=True, exist_ok=True)
+
+    ctx = build_template_context(video_record, cfg, "video", seq=seq)
+    ctx["category"] = "Video"
+
+    raw_folder = render_pattern(cfg.video_folder_pattern or "", ctx)
+    segments = [
+        _sanitize_segment(seg, "Sonstiges")
+        for seg in re.split(r"[\\/]+", raw_folder)
+        if seg.strip()
+    ]
+    dest_dir = target_root
+    for seg in segments:
+        dest_dir = dest_dir / seg
+
+    raw_filename = render_pattern(cfg.video_filename_pattern or "{date}_{orig}.{ext}", ctx)
+    safe_filename = _sanitize_segment(raw_filename, f"{ctx['date']}_{ctx['orig']}.{ctx['ext']}")
+    if not safe_filename.lower().endswith(f".{ctx['ext'].lower()}"):
+        safe_filename = f"{safe_filename}.{ctx['ext']}"
+
+    candidate = (dest_dir / safe_filename).resolve()
+    try:
+        candidate.relative_to(target_root)
+    except ValueError as exc:
+        raise ValueError("Video-Zielpfad liegt außerhalb des konfigurierten Video-Zielordners.") from exc
+
+    if candidate.exists():
+        stem = candidate.stem
+        suffix = candidate.suffix
+        counter = 1
+        while True:
+            alt = candidate.with_name(f"{stem}_{counter}{suffix}")
+            if not alt.exists():
+                candidate = alt
+                break
+            counter += 1
+
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source_path, candidate)
+    return candidate
+
+
 def copy_image_safely(
     image_record: Dict[str, Any],
     cfg: AppConfig,

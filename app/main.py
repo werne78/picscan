@@ -18,7 +18,12 @@ from pydantic import BaseModel
 from app import __version__
 from app.analyzer import fetch_strata_models
 from app.config import AppConfig, STATIC_DIR, THUMBNAILS_DIR, load_config, save_config
-from app.copier import cleanup_previous_target_copy, copy_image_safely, preview_target_path
+from app.copier import (
+    cleanup_previous_target_copy,
+    copy_image_safely,
+    preview_target_path,
+    preview_video_target_path,
+)
 from app.database import Database
 from app.tagger import get_exiftool_status, write_metadata_to_copy
 from app.worker import ProcessingWorker
@@ -72,6 +77,8 @@ class ReviewDecisionRequest(BaseModel):
 class PreviewPatternRequest(BaseModel):
     folder_pattern: str = "{category}/{year}"
     filename_pattern: str = "{date}_{category}_{tag}_{orig}.{ext}"
+    video_folder_pattern: str = "{year}"
+    video_filename_pattern: str = "{date}_{orig}.{ext}"
     category_names: Dict[str, str] = {"wichtig": "Wichtig", "unwichtig": "Unwichtig", "review": "Review"}
 
 
@@ -109,6 +116,7 @@ async def get_config() -> Dict[str, Any]:
             "wichtig": preview_target_path(cfg, "wichtig"),
             "unwichtig": preview_target_path(cfg, "unwichtig"),
             "review": preview_target_path(cfg, "review"),
+            "video": preview_video_target_path(cfg),
         },
         "exiftool": get_exiftool_status(),
         "version": __version__,
@@ -124,6 +132,7 @@ async def update_config(payload: AppConfig) -> Dict[str, Any]:
             "wichtig": preview_target_path(saved, "wichtig"),
             "unwichtig": preview_target_path(saved, "unwichtig"),
             "review": preview_target_path(saved, "review"),
+            "video": preview_video_target_path(saved),
         },
     }
 
@@ -135,6 +144,8 @@ async def api_preview_pattern(req: PreviewPatternRequest) -> Dict[str, str]:
         update={
             "folder_pattern": req.folder_pattern,
             "filename_pattern": req.filename_pattern,
+            "video_folder_pattern": req.video_folder_pattern,
+            "video_filename_pattern": req.video_filename_pattern,
             "category_names": req.category_names,
         }
     )
@@ -142,6 +153,7 @@ async def api_preview_pattern(req: PreviewPatternRequest) -> Dict[str, str]:
         "wichtig": preview_target_path(temp_cfg, "wichtig"),
         "unwichtig": preview_target_path(temp_cfg, "unwichtig"),
         "review": preview_target_path(temp_cfg, "review"),
+        "video": preview_video_target_path(temp_cfg),
     }
 
 

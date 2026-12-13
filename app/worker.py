@@ -10,9 +10,9 @@ from typing import Any, Dict, List, Optional, Set
 
 from app.analyzer import analyze_image_with_strata, fetch_strata_models
 from app.config import AppConfig, load_config
-from app.copier import cleanup_previous_target_copy, copy_image_safely
+from app.copier import cleanup_previous_target_copy, copy_image_safely, copy_video_safely
 from app.database import Database
-from app.scanner import discover_image_files, scan_single_file
+from app.scanner import discover_image_files, is_video_file, scan_single_file
 from app.tagger import write_metadata_to_copy
 
 
@@ -165,7 +165,14 @@ class ProcessingWorker:
 
             source_path = Path(cfg.source_dir)
             target_path = Path(cfg.target_dir) if cfg.target_dir.strip() else None
-            files = await asyncio.to_thread(discover_image_files, source_path, target_path)
+            video_target_path = Path(cfg.video_target_dir) if cfg.video_target_dir.strip() else None
+            files = await asyncio.to_thread(
+                discover_image_files,
+                source_path,
+                target_path,
+                include_videos=cfg.include_videos,
+                video_target_dir=video_target_path,
+            )
             self._discovered_total = len(files)
             self._broadcast("status")
 
@@ -221,6 +228,41 @@ class ProcessingWorker:
                 self._broadcast("progress")
 
                 try:
+                    # Videos: keine KI-Klassifizierung, keine Schlagworte, direkt Kategorie "video" & eigener Zielordner
+                    if is_video_file(file_path):
+                        self.phase_message = f"Übertrage Video ({seq}/{len(pending)}): {rec['file_name']}"
+                        self.db.save_analysis(
+                            img_id,
+                            ai_category="video",
+                            ai_subcategory="Video",
+                            ai_confidence=1.0,
+                            ai_tag="video",
+                            ai_keywords=[],
+                            ai_description="",
+                            ai_reason="Video automatisch ohne KI-Klassifizierung übernommen.",
+                            ai_model="video-transfer",
+                            final_category="video",
+                            status="analyzed",
+                        )
+                        updated_rec = self.db.get_image(img_id) or rec
+                        if cfg.copy_mode == "direct":
+                            dest = await asyncio.to_thread(copy_video_safely, updated_rec, cfg, seq)
+                            self.db.mark_copied(img_id, str(dest), status="copied", tags_written=False)
+
+                        self.current_item = {
+                            "id": img_id,
+                            "file_name": rec["file_name"],
+                            "rel_path": rec["rel_path"],
+                            "thumbnail_name": "",
+                            "ai_category": "video",
+                            "ai_subcategory": "Video",
+                            "ai_reason": "Video in separaten Video-Zielordner übertragen.",
+                            "ai_confidence": 1.0,
+                        }
+                        self._processed_this_run += 1
+                        self._broadcast("progress")
+                        continue
+
                     meta_dict = json.loads(rec.get("metadata_json") or "{}")
                     metadata_summary = str(meta_dict.get("summary") or "")
                     is_obvious_screenshot = bool(meta_dict.get("is_obvious_screenshot", False))
@@ -354,6 +396,11 @@ class ProcessingWorker:
             img_id = int(rec["id"])
             final_cat = rec["final_category"]
             try:
+                if final_cat == "video":
+                    dest = await asyncio.to_thread(copy_video_safely, rec, cfg, seq)
+                    self.db.mark_copied(img_id, str(dest), status="copied", tags_written=False)
+                    copied += 1
+                    continue
                 dest = await asyncio.to_thread(copy_image_safely, rec, cfg, final_cat, seq)
                 tags_ok = False
                 if cfg.embed_metadata_in_copies:
@@ -403,7 +450,14 @@ class ProcessingWorker:
 
         source_path = Path(cfg.source_dir)
         target_path = Path(cfg.target_dir) if cfg.target_dir.strip() else None
-        files = await asyncio.to_thread(discover_image_files, source_path, target_path)
+        video_target_path = Path(cfg.video_target_dir) if cfg.video_target_dir.strip() else None
+        files = await asyncio.to_thread(
+            discover_image_files,
+            source_path,
+            target_path,
+            include_videos=cfg.include_videos,
+            video_target_dir=video_target_path,
+        )
         self._discovered_total = len(files)
         self._scanned_count = 0
 
