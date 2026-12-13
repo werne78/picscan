@@ -302,7 +302,7 @@ $("btn-rescan").addEventListener("click", async () => {
 $("btn-catalog-output").addEventListener("click", async () => {
   try {
     await api("/api/run/catalog-output", { method: "POST" });
-    showToast("Nachträgliche Katalogisierung des Output-Ordners gestartet.");
+    showToast("Zielordner-Aktualisierung (Geodaten & fehlende KI-Katalogisierung) gestartet.");
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1381,7 +1381,7 @@ async function initAndLoadMap() {
     if (data.total_with_gps === 0) {
       $("map-summary").textContent =
         `Noch keine Fotos mit GPS-Daten im Zielarchiv (${data.total_archive} archivierte Dateien). ` +
-        `Falls du bereits Fotos mit GPS archiviert hast, klicke auf „GPS nachscannen“.`;
+        `Nutze im Dashboard „Zielordner katalogisieren & ergänzen“, um fehlende Geodaten nachzutragen.`;
     } else {
       $("map-summary").textContent =
         `${data.total_filtered} von ${data.total_with_gps} Fotos mit GPS angezeigt (${data.total_archive} Dateien im Gesamtarchiv)`;
@@ -1449,16 +1449,6 @@ $("btn-map-reset").addEventListener("click", () => {
   $("map-year").value = "";
   $("map-country").value = "";
   initAndLoadMap();
-});
-$("btn-map-rescan-gps").addEventListener("click", async () => {
-  try {
-    showToast("Lese EXIF-GPS-Daten für archivierte Bilder nach…");
-    const res = await api("/api/map/rescan-gps", { method: "POST" });
-    showToast(`${res.checked} Bilder geprüft, ${res.found} mit GPS-Daten aktualisiert.`);
-    await initAndLoadMap();
-  } catch (err) {
-    showToast(err.message, true);
-  }
 });
 
 // Init

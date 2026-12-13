@@ -537,23 +537,26 @@ class ProcessingWorker:
                 return key
         return ""
 
-    async def _run_catalog_output(self, cfg: AppConfig) -> None:
-        try:
-            active_model = cfg.model_name.strip()
-            if not active_model:
-                self.state = "scanning"
-                self.phase_message = "Verbinde mit lokalem KI-API-Server..."
-                self._broadcast("status")
-                models = await fetch_strata_models(cfg)
-                if not models:
-                    raise RuntimeError(
-                        "Der lokale API-Server ist erreichbar, liefert aber kein geladenes Modell. "
-                        "Bitte zuerst ein Vision-Modell starten."
-                    )
-                active_model = models[0]["id"]
+    async def _run_face_recognition_placeholder(self, cfg: AppConfig) -> int:
+        """
+        Phase 3 (Platzhalter): Künftige lokale KI-Gesichtserkennung & Personennamen-Verschlagwortung
+        für den Zielordner (ohne Dateien umzusortieren).
+        """
+        _ = cfg
+        return 0
 
+    async def _run_catalog_output(self, cfg: AppConfig) -> None:
+        """
+        Vereinheitlichte Zielordner-Ergänzung (ohne Umsortieren/Verschieben von Dateien):
+        1. Fehlende Geoinformationen (EXIF-GPS + Offline-Ortsnamen) für alle Bilder im Zielordner ergänzen
+           + Videos im Video-Zielordner im Index registrieren.
+        2. Noch nicht von der KI bewertete Bilder analysieren und Schlagworte/Beschreibungen ergänzen.
+        3. Platzhalter für künftige KI-Gesichtserkennung & Personennamen-Verschlagwortung.
+        """
+        try:
+            # --- Phase 1: Zielordner scannen & fehlende Geoinformationen ergänzen ---
             self.state = "scanning"
-            self.phase_message = "Durchsuche Output-Ordner nach unkatalogisierten Bildern..."
+            self.phase_message = "Prüfe Zielordner auf fehlende Geodaten und unkatalogisierte Bilder..."
             self._broadcast("status")
 
             target_root = Path(cfg.target_dir).resolve()
@@ -562,6 +565,7 @@ class ProcessingWorker:
             self._discovered_total = len(files)
             self._broadcast("status")
 
+            geo_updated_count = 0
             for idx, fpath in enumerate(files, start=1):
                 if not await self._wait_if_paused():
                     self.state = "cancelled"
@@ -570,18 +574,23 @@ class ProcessingWorker:
                     return
 
                 self._scanned_count = idx
-                self.phase_message = f"Prüfe Output-Ordner ({idx}/{len(files)}): {fpath.name}"
+                self.phase_message = f"Prüfe Zielordner & Geodaten ({idx}/{len(files)}): {fpath.name}"
                 try:
                     info = await asyncio.to_thread(scan_single_file, fpath, target_root)
                     inferred_cat = self._infer_category_from_output_path(info["rel_path"], cfg)
-                    self.db.upsert_output_catalog_image(info, inferred_category=inferred_cat)
+                    _, _, geo_updated = self.db.upsert_output_catalog_image(
+                        info, inferred_category=inferred_cat
+                    )
+                    if geo_updated:
+                        geo_updated_count += 1
                 except Exception as exc:
                     self.last_error = f"Fehler beim Lesen von {fpath.name}: {exc}"
 
                 if idx % 10 == 0 or idx == len(files):
                     self._broadcast("status")
 
-            # Auch bereits vorhandene Videos im Video-Zielordner direkt in den permanenten Suchindex aufnehmen
+            # Bereits vorhandene Videos im Video-Zielordner direkt in den permanenten Suchindex aufnehmen
+            videos_indexed = 0
             if cfg.include_videos:
                 try:
                     video_root = resolve_video_target_root(cfg)
@@ -595,7 +604,7 @@ class ProcessingWorker:
                             if self.db.find_by_target_or_source_path(str(vpath.resolve())) is not None:
                                 continue
                             vinfo = await asyncio.to_thread(scan_single_file, vpath, video_root)
-                            vid_id, _ = self.db.upsert_output_catalog_image(
+                            vid_id, _, _ = self.db.upsert_output_catalog_image(
                                 vinfo, inferred_category="video"
                             )
                             self.db.save_analysis(
@@ -612,118 +621,144 @@ class ProcessingWorker:
                                 status="copied",
                             )
                             self.db.mark_copied(vid_id, str(vpath.resolve()), status="copied", tags_written=False)
+                            videos_indexed += 1
                 except Exception:
                     pass
 
+            # --- Phase 2: KI-Bewertung & Schlagworte nur für noch nicht analysierte Bilder (ohne Umsortieren) ---
             pending = self.db.get_catalog_pending_images()
             self._total_this_run = len(pending)
             self._started_at = time.monotonic()
-            self.state = "analyzing"
-            self._broadcast("status")
 
-            for seq, rec in enumerate(pending, start=1):
-                if not await self._wait_if_paused():
-                    self.state = "cancelled"
-                    self.phase_message = "Vom Benutzer abgebrochen."
+            if pending:
+                active_model = cfg.model_name.strip()
+                if not active_model:
+                    self.state = "scanning"
+                    self.phase_message = "Verbinde mit lokalem KI-API-Server..."
                     self._broadcast("status")
-                    return
-
-                img_id = int(rec["id"])
-                target_file = Path(rec["target_path"] or rec["source_path"])
-                self.phase_message = f"Katalogisiere Output ({seq}/{len(pending)}): {rec['file_name']}"
-                self.current_item = {
-                    "id": img_id,
-                    "file_name": rec["file_name"],
-                    "rel_path": rec["rel_path"],
-                    "thumbnail_name": rec["thumbnail_name"],
-                    "ai_category": rec.get("final_category") or "",
-                    "ai_reason": "Erzeuge Schlagworte & Beschreibung...",
-                    "ai_confidence": 0.0,
-                }
-                self._broadcast("progress")
-
-                try:
-                    meta_dict = json.loads(rec.get("metadata_json") or "{}")
-                    metadata_summary = str(meta_dict.get("summary") or "")
-                    result = await analyze_image_with_strata(
-                        file_path=target_file,
-                        cfg=cfg,
-                        metadata_summary=metadata_summary,
-                        model_override=active_model,
-                    )
-
-                    # Bereits bekannte Kategorie aus Ordnerstruktur beibehalten, sonst KI-Ergebnis nutzen
-                    existing_cat = rec.get("final_category") or ""
-                    if existing_cat in {"wichtig", "unwichtig", "review"}:
-                        final_cat = existing_cat
-                    else:
-                        ai_cat = result["category"]
-                        final_cat = (
-                            ai_cat
-                            if ai_cat in {"wichtig", "unwichtig"}
-                            and float(result["confidence"]) >= cfg.confidence_threshold
-                            else "review"
+                    models = await fetch_strata_models(cfg)
+                    if not models:
+                        raise RuntimeError(
+                            "Der lokale API-Server ist erreichbar, liefert aber kein geladenes Modell. "
+                            "Bitte zuerst ein Vision-Modell starten."
                         )
+                    active_model = models[0]["id"]
 
-                    self.db.save_analysis(
-                        img_id,
-                        ai_category=result["category"],
-                        ai_subcategory=result["subcategory"],
-                        ai_confidence=float(result["confidence"]),
-                        ai_tag=result["tag"],
-                        ai_keywords=result.get("keywords", []),
-                        ai_description=result.get("description", ""),
-                        ai_reason=result["reason"],
-                        ai_model=result["model"],
-                        final_category=final_cat,
-                        status="copied",
-                    )
+                self.state = "analyzing"
+                self._broadcast("status")
 
-                    tags_ok = False
-                    if cfg.embed_metadata_in_copies:
-                        kws = list(result.get("keywords") or [])
-                        if cfg.include_category_as_keyword and final_cat:
-                            cat_label = cfg.category_names.get(final_cat, final_cat.capitalize())
-                            if cat_label and cat_label.lower() not in {k.lower() for k in kws}:
-                                kws.insert(0, cat_label)
-                        tags_ok, _ = await asyncio.to_thread(
-                            write_metadata_to_copy,
-                            target_path=target_file,
-                            source_path=Path(rec["source_path"]),
-                            target_root=target_root,
-                            keywords=kws,
-                            description=result.get("description") or result.get("reason") or "",
-                            allow_target_in_place=True,
-                            source_root=source_root,
-                        )
+                for seq, rec in enumerate(pending, start=1):
+                    if not await self._wait_if_paused():
+                        self.state = "cancelled"
+                        self.phase_message = "Vom Benutzer abgebrochen."
+                        self._broadcast("status")
+                        return
 
-                    self.db.mark_copied(
-                        img_id,
-                        str(target_file),
-                        status="needs_review" if final_cat == "review" else "copied",
-                        tags_written=tags_ok,
-                    )
-
+                    img_id = int(rec["id"])
+                    target_file = Path(rec["target_path"] or rec["source_path"])
+                    self.phase_message = f"Katalogisiere Zielordner ({seq}/{len(pending)}): {rec['file_name']}"
                     self.current_item = {
                         "id": img_id,
                         "file_name": rec["file_name"],
                         "rel_path": rec["rel_path"],
                         "thumbnail_name": rec["thumbnail_name"],
-                        "ai_category": final_cat,
-                        "ai_subcategory": result["subcategory"],
-                        "ai_reason": result.get("description") or result["reason"],
-                        "ai_confidence": float(result["confidence"]),
+                        "ai_category": rec.get("final_category") or "",
+                        "ai_reason": "Erzeuge Bewertung, Schlagworte & Beschreibung...",
+                        "ai_confidence": 0.0,
                     }
-                    self._processed_this_run += 1
-                    self._broadcast("progress")
-                except Exception as exc:
-                    self.db.mark_error(img_id, str(exc))
-                    self.last_error = f"{rec['file_name']}: {exc}"
-                    self._processed_this_run += 1
                     self._broadcast("progress")
 
+                    try:
+                        meta_dict = json.loads(rec.get("metadata_json") or "{}")
+                        metadata_summary = str(meta_dict.get("summary") or "")
+                        result = await analyze_image_with_strata(
+                            file_path=target_file,
+                            cfg=cfg,
+                            metadata_summary=metadata_summary,
+                            model_override=active_model,
+                        )
+
+                        # Bereits bekannte Kategorie aus Ordnerstruktur beibehalten, sonst KI-Ergebnis nutzen (kein Umsortieren)
+                        existing_cat = rec.get("final_category") or ""
+                        if existing_cat in {"wichtig", "unwichtig", "review"}:
+                            final_cat = existing_cat
+                        else:
+                            ai_cat = result["category"]
+                            final_cat = (
+                                ai_cat
+                                if ai_cat in {"wichtig", "unwichtig"}
+                                and float(result["confidence"]) >= cfg.confidence_threshold
+                                else "review"
+                            )
+
+                        self.db.save_analysis(
+                            img_id,
+                            ai_category=result["category"],
+                            ai_subcategory=result["subcategory"],
+                            ai_confidence=float(result["confidence"]),
+                            ai_tag=result["tag"],
+                            ai_keywords=result.get("keywords", []),
+                            ai_description=result.get("description", ""),
+                            ai_reason=result["reason"],
+                            ai_model=result["model"],
+                            final_category=final_cat,
+                            status="copied",
+                        )
+
+                        tags_ok = False
+                        if cfg.embed_metadata_in_copies:
+                            kws = list(result.get("keywords") or [])
+                            if cfg.include_category_as_keyword and final_cat:
+                                cat_label = cfg.category_names.get(final_cat, final_cat.capitalize())
+                                if cat_label and cat_label.lower() not in {k.lower() for k in kws}:
+                                    kws.insert(0, cat_label)
+                            tags_ok, _ = await asyncio.to_thread(
+                                write_metadata_to_copy,
+                                target_path=target_file,
+                                source_path=Path(rec["source_path"]),
+                                target_root=target_root,
+                                keywords=kws,
+                                description=result.get("description") or result.get("reason") or "",
+                                allow_target_in_place=True,
+                                source_root=source_root,
+                            )
+
+                        self.db.mark_copied(
+                            img_id,
+                            str(target_file),
+                            status="needs_review" if final_cat == "review" else "copied",
+                            tags_written=tags_ok,
+                        )
+
+                        self.current_item = {
+                            "id": img_id,
+                            "file_name": rec["file_name"],
+                            "rel_path": rec["rel_path"],
+                            "thumbnail_name": rec["thumbnail_name"],
+                            "ai_category": final_cat,
+                            "ai_subcategory": result["subcategory"],
+                            "ai_reason": result.get("description") or result["reason"],
+                            "ai_confidence": float(result["confidence"]),
+                        }
+                        self._processed_this_run += 1
+                        self._broadcast("progress")
+                    except Exception as exc:
+                        self.db.mark_error(img_id, str(exc))
+                        self.last_error = f"{rec['file_name']}: {exc}"
+                        self._processed_this_run += 1
+                        self._broadcast("progress")
+
+            # --- Phase 3 (Platzhalter): KI-Gesichtserkennung & Personennamen ---
+            await self._run_face_recognition_placeholder(cfg)
+
             self.state = "completed"
-            self.phase_message = f"Output-Katalogisierung abgeschlossen ({len(pending)} Bilder analysiert)."
+            summary_parts = [
+                f"{geo_updated_count} Geodaten ergänzt",
+                f"{len(pending)} Bilder per KI katalogisiert",
+            ]
+            if videos_indexed > 0:
+                summary_parts.append(f"{videos_indexed} Videos indiziert")
+            self.phase_message = f"Zielordner aktualisiert ({', '.join(summary_parts)})."
             self._broadcast("completed")
 
         except Exception as exc:

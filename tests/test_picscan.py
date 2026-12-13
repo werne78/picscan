@@ -376,6 +376,32 @@ class TestPicScan(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(hits[0]["id"], img_id)
 
+        # Vereinheitlichte Zielordner-Katalogisierung ergänzt fehlende Geodaten bei bereits bekannten Bildern ohne erneute KI-Analyse
+        img2 = self.dst / "Wichtig" / "2025" / "already_tagged.jpg"
+        _create_test_image(img2)
+        info2 = scan_single_file(img2, self.dst)
+        id2, needs_ai_first, _ = db.upsert_output_catalog_image(info2, inferred_category="wichtig")
+        self.assertTrue(needs_ai_first)
+        db.save_analysis(
+            id2,
+            ai_category="wichtig",
+            ai_subcategory="Urlaub",
+            ai_confidence=0.95,
+            ai_tag="urlaub",
+            ai_keywords=["Urlaub"],
+            ai_description="Bereits verschlagwortet.",
+            ai_reason="Test",
+            ai_model="test",
+            final_category="wichtig",
+            status="copied",
+        )
+        info2_with_geo = {**info2, "has_gps": True, "gps_lat": lat, "gps_lon": lon, "geo_city": geo["city"], "geo_country": geo["country"]}
+        id2_again, needs_ai_second, geo_updated = db.upsert_output_catalog_image(info2_with_geo, inferred_category="wichtig")
+        self.assertEqual(id2_again, id2)
+        self.assertFalse(needs_ai_second)
+        self.assertTrue(geo_updated)
+        self.assertEqual(db.get_image(id2)["geo_country"], "Deutschland")
+
 
 if __name__ == "__main__":
     unittest.main()

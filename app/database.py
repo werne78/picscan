@@ -478,25 +478,54 @@ class Database:
         data: Dict[str, Any],
         *,
         inferred_category: str = "",
-    ) -> tuple[int, bool]:
-        """Registriert ein Bild direkt aus dem Output-Ordner für die nachträgliche Katalogisierung."""
+    ) -> tuple[int, bool, bool]:
+        """
+        Registriert ein Bild aus dem Zielordner oder ergänzt fehlende Geodaten bei bereits
+        bekannten Bildern. Gibt (id, needs_ai_analysis, geo_updated) zurück.
+        """
         now = _utc_now()
         path_str = data["source_path"]
+        has_new_geo = (
+            bool(data.get("has_gps"))
+            and data.get("gps_lat") is not None
+            and data.get("gps_lon") is not None
+        )
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, ai_keywords, status FROM images WHERE target_path = ? OR source_path = ? LIMIT 1",
+                "SELECT id, ai_keywords, status, gps_lat FROM images WHERE target_path = ? OR source_path = ? LIMIT 1",
                 (path_str, path_str),
             ).fetchone()
             if row is not None:
-                # Falls bereits Schlagworte vorhanden sind, nicht erneut analysieren
+                img_id = int(row["id"])
+                geo_updated = False
+                if row["gps_lat"] is None and has_new_geo:
+                    conn.execute(
+                        """
+                        UPDATE images
+                        SET has_gps = 1, gps_lat = ?, gps_lon = ?, geo_city = ?, geo_country = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            data.get("gps_lat"),
+                            data.get("gps_lon"),
+                            data.get("geo_city", ""),
+                            data.get("geo_country", ""),
+                            now,
+                            img_id,
+                        ),
+                    )
+                    self._sync_fts_in_conn(conn, img_id)
+                    geo_updated = True
+
+                # Falls bereits Schlagworte vorhanden sind, nicht erneut per KI analysieren
                 has_kws = bool(row["ai_keywords"] and row["ai_keywords"].strip() not in {"", "[]"})
                 if has_kws and row["status"] != "error":
-                    return int(row["id"]), False
+                    return img_id, False, geo_updated
                 conn.execute(
                     "UPDATE images SET status = 'catalog_pending', error_message = '', updated_at = ? WHERE id = ?",
-                    (now, row["id"]),
+                    (now, img_id),
                 )
-                return int(row["id"]), True
+                return img_id, True, geo_updated
 
             cur = conn.execute(
                 """
@@ -535,7 +564,7 @@ class Database:
             )
             new_id = int(cur.lastrowid)
             self._sync_fts_in_conn(conn, new_id)
-            return new_id, True
+            return new_id, True, has_new_geo
 
     def get_catalog_pending_images(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
