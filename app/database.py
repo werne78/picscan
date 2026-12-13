@@ -468,7 +468,7 @@ class Database:
     def find_by_target_or_source_path(self, file_path: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM images WHERE target_path = ? OR source_path = ? LIMIT 1",
+                "SELECT * FROM images WHERE target_path = ? COLLATE NOCASE OR source_path = ? COLLATE NOCASE LIMIT 1",
                 (file_path, file_path),
             ).fetchone()
             return dict(row) if row else None
@@ -485,16 +485,37 @@ class Database:
         """
         now = _utc_now()
         path_str = data["source_path"]
+        sha256 = (data.get("sha256") or "").strip()
         has_new_geo = (
             bool(data.get("has_gps"))
             and data.get("gps_lat") is not None
             and data.get("gps_lon") is not None
         )
         with self._connect() as conn:
+            # 1. Case-insensitiver Pfad-Abgleich (Windows-kompatibel)
             row = conn.execute(
-                "SELECT id, ai_keywords, status, gps_lat FROM images WHERE target_path = ? OR source_path = ? LIMIT 1",
+                """
+                SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
+                FROM images
+                WHERE target_path = ? COLLATE NOCASE OR source_path = ? COLLATE NOCASE
+                LIMIT 1
+                """,
                 (path_str, path_str),
             ).fetchone()
+
+            # 2. Fallback über SHA-256 (z. B. wenn der Zielordner verschoben wurde oder Laufwerksbuchstabe sich änderte)
+            if row is None and sha256:
+                row = conn.execute(
+                    """
+                    SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
+                    FROM images
+                    WHERE sha256 = ? AND status != 'duplicate'
+                    ORDER BY CASE WHEN target_path != '' THEN 0 ELSE 1 END, id ASC
+                    LIMIT 1
+                    """,
+                    (sha256,),
+                ).fetchone()
+
             if row is not None:
                 img_id = int(row["id"])
                 geo_updated = False
@@ -517,10 +538,29 @@ class Database:
                     self._sync_fts_in_conn(conn, img_id)
                     geo_updated = True
 
-                # Falls bereits Schlagworte vorhanden sind, nicht erneut per KI analysieren
+                # Zielpfad aktualisieren, falls per SHA-256 gefunden und Pfad leer/veraltet war
+                if not row["target_path"] or row["target_path"].lower() != path_str.lower():
+                    conn.execute(
+                        "UPDATE images SET target_path = ?, updated_at = ? WHERE id = ?",
+                        (path_str, now, img_id),
+                    )
+
+                # Bereits von der KI bewertete Bilder (Schlagworte ODER KI-Modell + Kategorie vorhanden) NICHT erneut analysieren
                 has_kws = bool(row["ai_keywords"] and row["ai_keywords"].strip() not in {"", "[]"})
-                if has_kws and row["status"] != "error":
+                already_evaluated = has_kws or (
+                    bool((row["ai_model"] or "").strip())
+                    and (row["final_category"] or "") in {"wichtig", "unwichtig", "review", "video"}
+                )
+                if already_evaluated and row["status"] != "error":
+                    # Falls noch aus einem früheren abgebrochenen Lauf auf catalog_pending, sauber zurück auf copied/needs_review
+                    if row["status"] == "catalog_pending":
+                        restored_status = "needs_review" if row["final_category"] == "review" else "copied"
+                        conn.execute(
+                            "UPDATE images SET status = ?, updated_at = ? WHERE id = ?",
+                            (restored_status, now, img_id),
+                        )
                     return img_id, False, geo_updated
+
                 conn.execute(
                     "UPDATE images SET status = 'catalog_pending', error_message = '', updated_at = ? WHERE id = ?",
                     (now, img_id),

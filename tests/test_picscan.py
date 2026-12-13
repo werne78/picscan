@@ -378,7 +378,7 @@ class TestPicScan(unittest.TestCase):
 
         # Vereinheitlichte Zielordner-Katalogisierung ergänzt fehlende Geodaten bei bereits bekannten Bildern ohne erneute KI-Analyse
         img2 = self.dst / "Wichtig" / "2025" / "already_tagged.jpg"
-        _create_test_image(img2)
+        _create_test_image(img2, color=(40, 90, 140))
         info2 = scan_single_file(img2, self.dst)
         id2, needs_ai_first, _ = db.upsert_output_catalog_image(info2, inferred_category="wichtig")
         self.assertTrue(needs_ai_first)
@@ -401,6 +401,12 @@ class TestPicScan(unittest.TestCase):
         self.assertFalse(needs_ai_second)
         self.assertTrue(geo_updated)
         self.assertEqual(db.get_image(id2)["geo_country"], "Deutschland")
+
+        # Case-insensitiver Pfad-Abgleich (Windows) darf Bild ebenfalls nicht erneut per KI analysieren
+        info2_diff_case = {**info2_with_geo, "source_path": info2_with_geo["source_path"].lower()}
+        id2_case, needs_ai_case, _ = db.upsert_output_catalog_image(info2_diff_case, inferred_category="wichtig")
+        self.assertEqual(id2_case, id2)
+        self.assertFalse(needs_ai_case)
 
 
 if __name__ == "__main__":
