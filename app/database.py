@@ -473,6 +473,50 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def find_catalog_match(self, path_str: str, rel_path: str = "") -> Optional[Dict[str, Any]]:
+        """Schneller DB-Abgleich für Zielordner-Dateien (ohne Hashing/Pixel-Dekodierung)."""
+        rel_norm = str(rel_path or "").replace("/", "\\").lstrip("\\")
+        eval_order = (
+            "ORDER BY CASE WHEN (ai_keywords != '' AND ai_keywords != '[]') OR ai_model != '' "
+            "THEN 0 ELSE 1 END, id ASC"
+        )
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
+                FROM images
+                WHERE target_path = ? COLLATE NOCASE OR source_path = ? COLLATE NOCASE
+                {eval_order}
+                LIMIT 1
+                """,
+                (path_str, path_str),
+            ).fetchone()
+            if row is None and rel_norm:
+                row = conn.execute(
+                    f"""
+                    SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
+                    FROM images
+                    WHERE target_path LIKE ? COLLATE NOCASE AND status != 'duplicate'
+                    {eval_order}
+                    LIMIT 1
+                    """,
+                    (f"%\\{rel_norm}",),
+                ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def is_row_already_evaluated(row: Dict[str, Any]) -> bool:
+        if row.get("status") == "error":
+            return False
+        kws = str(row.get("ai_keywords") or "").strip()
+        has_kws = bool(kws and kws not in {"", "[]"})
+        final_cat = str(row.get("final_category") or "").strip()
+        return (
+            has_kws
+            or (bool(str(row.get("ai_model") or "").strip()) and final_cat in {"wichtig", "unwichtig", "review", "video"})
+            or (row.get("status") == "copied" and final_cat in {"wichtig", "unwichtig", "video"})
+        )
+
     def upsert_output_catalog_image(
         self,
         data: Dict[str, Any],
@@ -485,35 +529,54 @@ class Database:
         """
         now = _utc_now()
         path_str = data["source_path"]
+        rel_norm = str(data.get("rel_path") or "").replace("/", "\\").lstrip("\\")
         sha256 = (data.get("sha256") or "").strip()
         has_new_geo = (
             bool(data.get("has_gps"))
             and data.get("gps_lat") is not None
             and data.get("gps_lon") is not None
         )
+        eval_order = (
+            "ORDER BY CASE WHEN (ai_keywords != '' AND ai_keywords != '[]') OR ai_model != '' "
+            "THEN 0 ELSE 1 END, id ASC"
+        )
         with self._connect() as conn:
-            # 1. Case-insensitiver Pfad-Abgleich (Windows-kompatibel)
+            # 1. Case-insensitiver Pfad-Abgleich (Windows-kompatibel), bevorzugt bereits bewertete Einträge
             row = conn.execute(
-                """
+                f"""
                 SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
                 FROM images
                 WHERE target_path = ? COLLATE NOCASE OR source_path = ? COLLATE NOCASE
+                {eval_order}
                 LIMIT 1
                 """,
                 (path_str, path_str),
             ).fetchone()
 
-            # 2. Fallback über SHA-256 (z. B. wenn der Zielordner verschoben wurde oder Laufwerksbuchstabe sich änderte)
+            # 2. Fallback über SHA-256 (falls Zielordner verschoben wurde und Datei unverändert ist)
             if row is None and sha256:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
                     FROM images
                     WHERE sha256 = ? AND status != 'duplicate'
-                    ORDER BY CASE WHEN target_path != '' THEN 0 ELSE 1 END, id ASC
+                    {eval_order}
                     LIMIT 1
                     """,
                     (sha256,),
+                ).fetchone()
+
+            # 3. Fallback über relativen Zielpfad (z. B. Zielordner verschoben NACH ExifTool-XMP-Schreiben)
+            if row is None and rel_norm:
+                row = conn.execute(
+                    f"""
+                    SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
+                    FROM images
+                    WHERE target_path LIKE ? COLLATE NOCASE AND status != 'duplicate'
+                    {eval_order}
+                    LIMIT 1
+                    """,
+                    (f"%\\{rel_norm}",),
                 ).fetchone()
 
             if row is not None:
@@ -538,23 +601,24 @@ class Database:
                     self._sync_fts_in_conn(conn, img_id)
                     geo_updated = True
 
-                # Zielpfad aktualisieren, falls per SHA-256 gefunden und Pfad leer/veraltet war
+                # Zielpfad aktualisieren, falls per SHA-256/Relativpfad gefunden und Pfad leer/veraltet war
                 if not row["target_path"] or row["target_path"].lower() != path_str.lower():
                     conn.execute(
                         "UPDATE images SET target_path = ?, updated_at = ? WHERE id = ?",
                         (path_str, now, img_id),
                     )
 
-                # Bereits von der KI bewertete Bilder (Schlagworte ODER KI-Modell + Kategorie vorhanden) NICHT erneut analysieren
+                # Bereits bewertete Bilder (Schlagworte ODER KI-Modell + Kategorie ODER kopiert+kategorisiert) überspringen
                 has_kws = bool(row["ai_keywords"] and row["ai_keywords"].strip() not in {"", "[]"})
-                already_evaluated = has_kws or (
-                    bool((row["ai_model"] or "").strip())
-                    and (row["final_category"] or "") in {"wichtig", "unwichtig", "review", "video"}
+                final_cat = (row["final_category"] or "").strip()
+                already_evaluated = (
+                    has_kws
+                    or (bool((row["ai_model"] or "").strip()) and final_cat in {"wichtig", "unwichtig", "review", "video"})
+                    or (row["status"] == "copied" and final_cat in {"wichtig", "unwichtig", "video"})
                 )
                 if already_evaluated and row["status"] != "error":
-                    # Falls noch aus einem früheren abgebrochenen Lauf auf catalog_pending, sauber zurück auf copied/needs_review
                     if row["status"] == "catalog_pending":
-                        restored_status = "needs_review" if row["final_category"] == "review" else "copied"
+                        restored_status = "needs_review" if final_cat == "review" else "copied"
                         conn.execute(
                             "UPDATE images SET status = ?, updated_at = ? WHERE id = ?",
                             (restored_status, now, img_id),

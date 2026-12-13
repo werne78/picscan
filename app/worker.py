@@ -17,6 +17,7 @@ from app.copier import (
     resolve_video_target_root,
 )
 from app.database import Database
+from app.metadata import extract_embedded_tags, extract_gps_only
 from app.scanner import discover_image_files, is_video_file, scan_single_file
 from app.tagger import write_metadata_to_copy
 
@@ -566,6 +567,9 @@ class ProcessingWorker:
             self._broadcast("status")
 
             geo_updated_count = 0
+            already_done_count = 0
+            imported_xmp_count = 0
+            pending_ids: List[int] = []
             for idx, fpath in enumerate(files, start=1):
                 if not await self._wait_if_paused():
                     self.state = "cancelled"
@@ -576,17 +580,64 @@ class ProcessingWorker:
                 self._scanned_count = idx
                 self.phase_message = f"Prüfe Zielordner & Geodaten ({idx}/{len(files)}): {fpath.name}"
                 try:
-                    info = await asyncio.to_thread(scan_single_file, fpath, target_root)
-                    inferred_cat = self._infer_category_from_output_path(info["rel_path"], cfg)
-                    _, _, geo_updated = self.db.upsert_output_catalog_image(
-                        info, inferred_category=inferred_cat
-                    )
-                    if geo_updated:
-                        geo_updated_count += 1
+                    resolved = fpath.resolve()
+                    try:
+                        rel_str = str(resolved.relative_to(target_root))
+                    except ValueError:
+                        rel_str = resolved.name
+
+                    # Schnellpfad: bereits bewertete Bilder ohne SHA-256/Thumbnail/Pixel-Dekodierung prüfen
+                    existing = self.db.find_catalog_match(str(resolved), rel_str)
+                    if existing is not None and self.db.is_row_already_evaluated(existing):
+                        already_done_count += 1
+                        if existing.get("gps_lat") is None:
+                            geo = await asyncio.to_thread(extract_gps_only, resolved)
+                            if geo.get("has_gps") and geo.get("gps_lat") is not None:
+                                self.db.update_geo(
+                                    int(existing["id"]),
+                                    has_gps=True,
+                                    gps_lat=geo["gps_lat"],
+                                    gps_lon=geo["gps_lon"],
+                                    geo_city=geo.get("geo_city", ""),
+                                    geo_country=geo.get("geo_country", ""),
+                                )
+                                geo_updated_count += 1
+                    else:
+                        info = await asyncio.to_thread(scan_single_file, fpath, target_root)
+                        inferred_cat = self._infer_category_from_output_path(info["rel_path"], cfg)
+                        img_id, needs_ai, geo_updated = self.db.upsert_output_catalog_image(
+                            info, inferred_category=inferred_cat
+                        )
+                        if geo_updated:
+                            geo_updated_count += 1
+                        if needs_ai:
+                            # Prüfen, ob bereits eingebettete XMP/EXIF-Schlagworte in der Datei liegen (z. B. aus früherem Lauf)
+                            embedded = await asyncio.to_thread(extract_embedded_tags, resolved)
+                            if embedded.get("keywords"):
+                                final_cat = inferred_cat or "wichtig"
+                                self.db.save_analysis(
+                                    img_id,
+                                    ai_category=final_cat,
+                                    ai_subcategory="",
+                                    ai_confidence=1.0,
+                                    ai_tag=embedded["keywords"][0].lower()[:40],
+                                    ai_keywords=embedded["keywords"],
+                                    ai_description=embedded.get("description", ""),
+                                    ai_reason="Eingebettete XMP/EXIF-Schlagworte aus Bilddatei übernommen.",
+                                    ai_model="embedded-xmp",
+                                    final_category=final_cat,
+                                    status="copied",
+                                )
+                                self.db.mark_copied(img_id, str(resolved), status="copied", tags_written=True)
+                                imported_xmp_count += 1
+                            else:
+                                pending_ids.append(img_id)
+                        else:
+                            already_done_count += 1
                 except Exception as exc:
                     self.last_error = f"Fehler beim Lesen von {fpath.name}: {exc}"
 
-                if idx % 10 == 0 or idx == len(files):
+                if idx % 20 == 0 or idx == len(files):
                     self._broadcast("status")
 
             # Bereits vorhandene Videos im Video-Zielordner direkt in den permanenten Suchindex aufnehmen
@@ -625,8 +676,8 @@ class ProcessingWorker:
                 except Exception:
                     pass
 
-            # --- Phase 2: KI-Bewertung & Schlagworte nur für noch nicht analysierte Bilder (ohne Umsortieren) ---
-            pending = self.db.get_catalog_pending_images()
+            # --- Phase 2: KI-Bewertung & Schlagworte nur für wirklich noch nicht bewertete Bilder (ohne Umsortieren) ---
+            pending = [rec for pid in pending_ids if (rec := self.db.get_image(pid)) is not None]
             self._total_this_run = len(pending)
             self._started_at = time.monotonic()
 
@@ -753,9 +804,12 @@ class ProcessingWorker:
 
             self.state = "completed"
             summary_parts = [
+                f"{already_done_count} bereits bewertet übersprungen",
                 f"{geo_updated_count} Geodaten ergänzt",
                 f"{len(pending)} Bilder per KI katalogisiert",
             ]
+            if imported_xmp_count > 0:
+                summary_parts.insert(1, f"{imported_xmp_count} aus XMP-Tags übernommen")
             if videos_indexed > 0:
                 summary_parts.append(f"{videos_indexed} Videos indiziert")
             self.phase_message = f"Zielordner aktualisiert ({', '.join(summary_parts)})."

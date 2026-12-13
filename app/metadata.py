@@ -22,12 +22,15 @@ except Exception:
 # EXIF Tag IDs
 TAG_MAKE = 271
 TAG_MODEL = 272
+TAG_ORIENTATION = 274
 TAG_SOFTWARE = 305
 TAG_DATETIME = 306
 TAG_EXIF_IFD = 34665
 TAG_GPS_IFD = 34853
 TAG_DATETIME_ORIGINAL = 36867
 TAG_DATETIME_DIGITIZED = 36868
+TAG_XP_COMMENT = 40092
+TAG_XP_KEYWORDS = 40094
 
 SCREENSHOT_NAME_RE = re.compile(
     r"(^|[_\-\s])(screenshot|bildschirmfoto|bildschirmaufnahme|snipping|snip|screen_?shot|greenshot|sharex|lightshot)([_\-\s\d\.]|$)",
@@ -128,6 +131,102 @@ def _extract_gps_coords(gps_ifd: Any) -> Tuple[Optional[float], Optional[float]]
     return lat, lon
 
 
+def extract_gps_only(file_path: Path) -> Dict[str, Any]:
+    """Liest ausschließlich EXIF-GPS-Koordinaten + Offline-Ortsnamen aus dem Datei-Header (ohne Pixel-Dekodierung)."""
+    try:
+        with Image.open(file_path) as img:
+            exif = img.getexif()
+            if not exif:
+                return {"has_gps": False, "gps_lat": None, "gps_lon": None, "geo_city": "", "geo_country": ""}
+            gps_ifd = exif.get_ifd(TAG_GPS_IFD)
+            if not gps_ifd:
+                return {"has_gps": False, "gps_lat": None, "gps_lon": None, "geo_city": "", "geo_country": ""}
+            gps_lat, gps_lon = _extract_gps_coords(gps_ifd)
+            if gps_lat is None or gps_lon is None:
+                return {"has_gps": False, "gps_lat": None, "gps_lon": None, "geo_city": "", "geo_country": ""}
+            geo = reverse_geocode(gps_lat, gps_lon)
+            return {
+                "has_gps": True,
+                "gps_lat": gps_lat,
+                "gps_lon": gps_lon,
+                "geo_city": geo.get("city", ""),
+                "geo_country": geo.get("country", ""),
+            }
+    except Exception:
+        return {"has_gps": False, "gps_lat": None, "gps_lon": None, "geo_city": "", "geo_country": ""}
+
+
+def _decode_xp_string(raw: Any) -> str:
+    """Dekodiert Windows EXIF XPKeywords / XPComment (UTF-16LE Bytes oder String)."""
+    if raw is None:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return raw.decode("utf-16-le", errors="ignore").replace("\x00", "").strip()
+        except Exception:
+            return ""
+    if isinstance(raw, (tuple, list)):
+        try:
+            return bytes(raw).decode("utf-16-le", errors="ignore").replace("\x00", "").strip()
+        except Exception:
+            return ""
+    return str(raw).replace("\x00", "").strip()
+
+
+def extract_embedded_tags(file_path: Path) -> Dict[str, Any]:
+    """
+    Liest bereits eingebettete Schlagworte & Beschreibungen (XMP-dc:Subject/Description,
+    EXIF:XPKeywords/XPComment) rein lesend aus dem Datei-Header (ohne Pixel-Dekodierung).
+    """
+    keywords: List[str] = []
+    seen: set[str] = set()
+    description = ""
+
+    def _add_kw(val: str) -> None:
+        c = val.strip()
+        if c and c.lower() not in seen:
+            seen.add(c.lower())
+            keywords.append(c)
+
+    try:
+        with Image.open(file_path) as img:
+            # 1. EXIF XPKeywords (40094) & XPComment (40092)
+            exif = img.getexif()
+            if exif:
+                xp_kw = _decode_xp_string(exif.get(TAG_XP_KEYWORDS))
+                if xp_kw:
+                    for part in re.split(r"[;,]+", xp_kw):
+                        _add_kw(part)
+                xp_desc = _decode_xp_string(exif.get(TAG_XP_COMMENT))
+                if xp_desc:
+                    description = xp_desc
+
+            # 2. XMP-Packet (dc:subject & dc:description)
+            xmp_raw = img.info.get("xmp")
+            if isinstance(xmp_raw, (bytes, bytearray)):
+                xmp_text = xmp_raw.decode("utf-8", errors="ignore")
+            elif isinstance(xmp_raw, str):
+                xmp_text = xmp_raw
+            else:
+                xmp_text = ""
+
+            if xmp_text:
+                subj_m = re.search(r"<dc:subject\b[^>]*>(.*?)</dc:subject>", xmp_text, re.DOTALL | re.IGNORECASE)
+                if subj_m:
+                    for li in re.findall(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", subj_m.group(1), re.DOTALL | re.IGNORECASE):
+                        _add_kw(re.sub(r"<[^>]+>", "", li))
+                if not description:
+                    desc_m = re.search(r"<dc:description\b[^>]*>(.*?)</dc:description>", xmp_text, re.DOTALL | re.IGNORECASE)
+                    if desc_m:
+                        li_m = re.search(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", desc_m.group(1), re.DOTALL | re.IGNORECASE)
+                        if li_m:
+                            description = re.sub(r"<[^>]+>", "", li_m.group(1)).strip()
+    except Exception:
+        pass
+
+    return {"keywords": keywords, "description": description}
+
+
 def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any]:
     """Liest EXIF-Daten, Auflösung und Metadaten-Signale rein lesend aus."""
     stat = file_path.stat()
@@ -178,14 +277,13 @@ def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any
                 except Exception:
                     pass
 
-            # Größe inkl. EXIF-Orientierung ermitteln
+            # Größe inkl. EXIF-Orientierung ohne vollständige Pixel-Dekodierung ermitteln
+            width, height = img.size
             try:
-                transposed = ImageOps.exif_transpose(img)
-                width, height = transposed.size
-                if transposed is not img:
-                    transposed.close()
+                if exif and exif.get(TAG_ORIENTATION) in {5, 6, 7, 8}:
+                    width, height = height, width
             except Exception:
-                width, height = img.size
+                pass
     except Exception as exc:
         return {
             "file_size": stat.st_size,
