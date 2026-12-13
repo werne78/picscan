@@ -86,6 +86,8 @@ function switchView(viewName) {
   } else if (viewName === "search") {
     loadSearchFacets();
     runSearch();
+  } else if (viewName === "map") {
+    initAndLoadMap();
   }
 }
 
@@ -1037,6 +1039,8 @@ function openSearchInspector(item) {
     xmpBadge.textContent = "Nur in DB";
   }
   const parts = [];
+  const loc = [item.geo_city, item.geo_country].filter(Boolean).join(", ");
+  if (loc) parts.push(`📍 ${loc}`);
   if (item.exif_date) parts.push(item.exif_date);
   if (item.camera_model) parts.push(item.camera_model);
   if (item.width && item.height) parts.push(`${item.width}×${item.height}`);
@@ -1106,6 +1110,355 @@ $("btn-search-clear").addEventListener("click", () => {
   activeSearchTag = "";
   loadSearchFacets();
   renderSearchEmptyPrompt();
+});
+
+// --- Kartensuche (100 % Offline: GeoJSON-Standard + automatisches PMTiles-Upgrade) ---
+let mapConfig = null;
+let mapEngine = null; // "leaflet" | "maplibre"
+let leafletMap = null;
+let leafletCluster = null;
+let maplibreMap = null;
+let pmtilesProtocolRegistered = false;
+let mapItemsCache = [];
+let inspectedMapItem = null;
+
+function openMapInspector(item) {
+  inspectedMapItem = item;
+  $("map-layout").classList.add("with-inspector");
+  $("map-inspector").classList.remove("hidden");
+  $("map-insp-title").textContent = item.file_name || "–";
+  $("map-insp-img").src = `/api/images/${item.id}/preview`;
+
+  const cat = item.final_category || item.ai_category;
+  const catBadge = $("map-insp-cat");
+  catBadge.className = `badge ${badgeClass(cat)}`;
+  catBadge.textContent = catLabel(cat);
+
+  const loc = [item.geo_city, item.geo_country].filter(Boolean).join(", ");
+  $("map-insp-location").textContent = loc ? `Standort: ${loc}` : "Standort: GPS-Koordinaten";
+  $("map-insp-coords").textContent =
+    item.gps_lat != null && item.gps_lon != null
+      ? `${Number(item.gps_lat).toFixed(5)}, ${Number(item.gps_lon).toFixed(5)}`
+      : "";
+
+  const metaParts = [];
+  if (item.exif_date) metaParts.push(item.exif_date);
+  if (item.camera_model) metaParts.push(item.camera_model);
+  if (item.width && item.height) metaParts.push(`${item.width}×${item.height}`);
+  $("map-insp-meta").textContent = metaParts.join(" · ");
+
+  const tagsEl = $("map-insp-tags");
+  tagsEl.innerHTML = "";
+  parseKeywords(item.ai_keywords).forEach((kw) => {
+    const span = document.createElement("span");
+    span.className = "mini-tag";
+    span.textContent = kw;
+    tagsEl.appendChild(span);
+  });
+
+  $("map-insp-desc").textContent = item.ai_description || item.ai_reason || "";
+  $("map-insp-path").textContent = item.target_path || item.source_path || "";
+
+  if (leafletMap) setTimeout(() => leafletMap.invalidateSize(), 120);
+  if (maplibreMap) setTimeout(() => maplibreMap.resize(), 120);
+}
+
+$("btn-map-insp-close").addEventListener("click", () => {
+  inspectedMapItem = null;
+  $("map-layout").classList.remove("with-inspector");
+  $("map-inspector").classList.add("hidden");
+  if (leafletMap) setTimeout(() => leafletMap.invalidateSize(), 120);
+  if (maplibreMap) setTimeout(() => maplibreMap.resize(), 120);
+});
+
+$("btn-map-insp-reveal").addEventListener("click", async () => {
+  if (!inspectedMapItem) return;
+  try {
+    await api(`/api/images/${inspectedMapItem.id}/reveal`, { method: "POST" });
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+async function ensureMapInitialized() {
+  if (!mapConfig) {
+    mapConfig = await api("/api/map/config");
+  }
+  const modeBadge = $("map-mode-badge");
+  const hintEl = $("map-pmtiles-hint");
+
+  if (mapConfig.mode === "pmtiles" && window.maplibregl && window.pmtiles) {
+    modeBadge.className = "badge badge-good";
+    modeBadge.textContent = `Offline-OSM (PMTiles: ${mapConfig.pmtiles_name})`;
+    hintEl.textContent = `Lokale Vektorkarte aktiv aus data/maps/${mapConfig.pmtiles_name}`;
+
+    if (mapEngine !== "maplibre") {
+      mapEngine = "maplibre";
+      if (!pmtilesProtocolRegistered) {
+        const protocol = new window.pmtiles.Protocol();
+        window.maplibregl.addProtocol("pmtiles", protocol.tile);
+        pmtilesProtocolRegistered = true;
+      }
+      const absUrl = `${window.location.origin}${mapConfig.pmtiles_url}`;
+      maplibreMap = new window.maplibregl.Map({
+        container: "map-canvas",
+        center: [10.4, 50.8],
+        zoom: 4,
+        attributionControl: false,
+        style: {
+          version: 8,
+          sources: {
+            osm: {
+              type: "vector",
+              url: `pmtiles://${absUrl}`,
+            },
+            photos: {
+              type: "geojson",
+              data: { type: "FeatureCollection", features: [] },
+              cluster: true,
+              clusterMaxZoom: 13,
+              clusterRadius: 48,
+            },
+          },
+          layers: [
+            { id: "bg", type: "background", paint: { "background-color": "#0b1220" } },
+            { id: "earth", type: "fill", source: "osm", "source-layer": "earth", paint: { "fill-color": "#162032" } },
+            { id: "water", type: "fill", source: "osm", "source-layer": "water", paint: { "fill-color": "#0b1220" } },
+            { id: "landuse", type: "fill", source: "osm", "source-layer": "landuse", paint: { "fill-color": "#1a2940", "fill-opacity": 0.5 } },
+            { id: "roads", type: "line", source: "osm", "source-layer": "roads", paint: { "line-color": "#334155", "line-width": 1.1 } },
+            { id: "boundaries", type: "line", source: "osm", "source-layer": "boundaries", paint: { "line-color": "#475569", "line-width": 1 } },
+            {
+              id: "photo-clusters",
+              type: "circle",
+              source: "photos",
+              filter: ["has", "point_count"],
+              paint: {
+                "circle-color": "#3b82f6",
+                "circle-radius": ["step", ["get", "point_count"], 18, 10, 22, 50, 26],
+                "circle-stroke-width": 3,
+                "circle-stroke-color": "#93c5fd",
+              },
+            },
+            {
+              id: "photo-cluster-count",
+              type: "symbol",
+              source: "photos",
+              filter: ["has", "point_count"],
+              layout: {
+                "text-field": "{point_count_abbreviated}",
+                "text-size": 13,
+              },
+              paint: { "text-color": "#ffffff" },
+            },
+            {
+              id: "photo-points",
+              type: "circle",
+              source: "photos",
+              filter: ["!", ["has", "point_count"]],
+              paint: {
+                "circle-color": "#0ea5e9",
+                "circle-radius": 8,
+                "circle-stroke-width": 2.5,
+                "circle-stroke-color": "#ffffff",
+              },
+            },
+          ],
+        },
+      });
+      maplibreMap.addControl(new window.maplibregl.NavigationControl(), "top-left");
+      maplibreMap.on("click", "photo-clusters", (e) => {
+        const feats = maplibreMap.queryRenderedFeatures(e.point, { layers: ["photo-clusters"] });
+        if (!feats.length) return;
+        const clusterId = feats[0].properties.cluster_id;
+        maplibreMap.getSource("photos").getClusterExpansionZoom(clusterId, (err, zoom) => {
+          if (err) return;
+          maplibreMap.easeTo({ center: feats[0].geometry.coordinates, zoom });
+        });
+      });
+      maplibreMap.on("click", "photo-points", (e) => {
+        const feat = e.features?.[0];
+        if (!feat) return;
+        const item = mapItemsCache.find((x) => x.id === Number(feat.properties.id));
+        if (item) openMapInspector(item);
+      });
+      maplibreMap.on("mouseenter", "photo-points", () => {
+        maplibreMap.getCanvas().style.cursor = "pointer";
+      });
+      maplibreMap.on("mouseleave", "photo-points", () => {
+        maplibreMap.getCanvas().style.cursor = "";
+      });
+    }
+    setTimeout(() => maplibreMap && maplibreMap.resize(), 120);
+    return;
+  }
+
+  // Standard: 100 % Offline-Weltkarte (Leaflet + Natural Earth GeoJSON)
+  modeBadge.className = "badge badge-info";
+  modeBadge.textContent = "Offline-Weltkarte (GeoJSON)";
+  hintEl.textContent = "Tipp: Lege für Straßen-Details optional eine lokale OSM-.pmtiles-Datei in data/maps/ ab.";
+
+  if (mapEngine !== "leaflet") {
+    mapEngine = "leaflet";
+    leafletMap = window.L.map("map-canvas", {
+      center: [49.5, 10.5],
+      zoom: 4,
+      minZoom: 2,
+      maxZoom: 12,
+      attributionControl: false,
+      worldCopyJump: true,
+    });
+
+    try {
+      const geoRes = await fetch(mapConfig.geojson_url);
+      const geoData = await geoRes.json();
+      window.L.geoJSON(geoData, {
+        style: () => ({
+          fillColor: "#1e293b",
+          fillOpacity: 0.95,
+          color: "#475569",
+          weight: 1,
+        }),
+        onEachFeature: (feature, layer) => {
+          const name = feature.properties?.name || "";
+          if (name) {
+            layer.bindTooltip(name, { sticky: true, className: "country-tooltip" });
+          }
+          layer.on("mouseover", () => layer.setStyle({ fillColor: "#28364e" }));
+          layer.on("mouseout", () => layer.setStyle({ fillColor: "#1e293b" }));
+        },
+      }).addTo(leafletMap);
+    } catch {}
+
+    leafletCluster = window.L.markerClusterGroup({
+      showCoverageOnHover: false,
+      maxClusterRadius: 48,
+      iconCreateFunction: (cluster) =>
+        window.L.divIcon({
+          html: `<div class="picscan-cluster">${cluster.getChildCount()}</div>`,
+          className: "",
+          iconSize: [44, 44],
+        }),
+    });
+    leafletMap.addLayer(leafletCluster);
+  }
+  setTimeout(() => leafletMap && leafletMap.invalidateSize(), 120);
+}
+
+async function initAndLoadMap() {
+  try {
+    await ensureMapInitialized();
+    const params = new URLSearchParams({
+      category: $("map-category").value,
+      year: $("map-year").value,
+      country: $("map-country").value,
+    });
+    const data = await api(`/api/map/items?${params.toString()}`);
+    mapItemsCache = data.items || [];
+
+    // Filter-Dropdowns aktualisieren
+    const yrSel = $("map-year");
+    const prevYr = yrSel.value;
+    yrSel.innerHTML = '<option value="">Alle Jahre</option>';
+    (data.years || []).forEach((y) => {
+      const opt = document.createElement("option");
+      opt.value = y.year;
+      opt.textContent = `${y.year} (${y.count})`;
+      if (y.year === prevYr) opt.selected = true;
+      yrSel.appendChild(opt);
+    });
+
+    const cSel = $("map-country");
+    const prevC = cSel.value;
+    cSel.innerHTML = '<option value="">Alle Länder</option>';
+    (data.countries || []).forEach((c) => {
+      const opt = document.createElement("option");
+      opt.value = c.country;
+      opt.textContent = `${c.country} (${c.count})`;
+      if (c.country === prevC) opt.selected = true;
+      cSel.appendChild(opt);
+    });
+
+    if (data.total_with_gps === 0) {
+      $("map-summary").textContent =
+        `Noch keine Fotos mit GPS-Daten im Zielarchiv (${data.total_archive} archivierte Dateien). ` +
+        `Falls du bereits Fotos mit GPS archiviert hast, klicke auf „GPS nachscannen“.`;
+    } else {
+      $("map-summary").textContent =
+        `${data.total_filtered} von ${data.total_with_gps} Fotos mit GPS angezeigt (${data.total_archive} Dateien im Gesamtarchiv)`;
+    }
+
+    if (mapEngine === "leaflet" && leafletCluster) {
+      leafletCluster.clearLayers();
+      const bounds = [];
+      mapItemsCache.forEach((item) => {
+        const lat = Number(item.gps_lat);
+        const lon = Number(item.gps_lon);
+        if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+        bounds.push([lat, lon]);
+        const thumbUrl = item.thumbnail_name
+          ? `/api/thumbnails/${encodeURIComponent(item.thumbnail_name)}`
+          : "";
+        const icon = window.L.divIcon({
+          html: `<div class="picscan-pin">${thumbUrl ? `<img src="${thumbUrl}" alt="" />` : "📷"}</div>`,
+          className: "",
+          iconSize: [40, 40],
+          iconAnchor: [20, 20],
+        });
+        const marker = window.L.marker([lat, lon], { icon });
+        const loc = [item.geo_city, item.geo_country].filter(Boolean).join(", ");
+        marker.bindTooltip(loc ? `${item.file_name} (${loc})` : item.file_name, {
+          className: "country-tooltip",
+        });
+        marker.on("click", () => openMapInspector(item));
+        leafletCluster.addLayer(marker);
+      });
+      if (bounds.length > 0) {
+        leafletMap.fitBounds(bounds, { padding: [45, 45], maxZoom: 10 });
+      }
+    } else if (mapEngine === "maplibre" && maplibreMap) {
+      const fc = {
+        type: "FeatureCollection",
+        features: mapItemsCache.map((item) => ({
+          type: "Feature",
+          properties: { id: item.id, name: item.file_name },
+          geometry: { type: "Point", coordinates: [Number(item.gps_lon), Number(item.gps_lat)] },
+        })),
+      };
+      const applyData = () => {
+        const src = maplibreMap.getSource("photos");
+        if (src) src.setData(fc);
+        if (fc.features.length > 0) {
+          const b = new window.maplibregl.LngLatBounds();
+          fc.features.forEach((f) => b.extend(f.geometry.coordinates));
+          maplibreMap.fitBounds(b, { padding: 50, maxZoom: 11 });
+        }
+      };
+      if (maplibreMap.isStyleLoaded()) applyData();
+      else maplibreMap.once("load", applyData);
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+$("map-category").addEventListener("change", initAndLoadMap);
+$("map-year").addEventListener("change", initAndLoadMap);
+$("map-country").addEventListener("change", initAndLoadMap);
+$("btn-map-reset").addEventListener("click", () => {
+  $("map-category").value = "all";
+  $("map-year").value = "";
+  $("map-country").value = "";
+  initAndLoadMap();
+});
+$("btn-map-rescan-gps").addEventListener("click", async () => {
+  try {
+    showToast("Lese EXIF-GPS-Daten für archivierte Bilder nach…");
+    const res = await api("/api/map/rescan-gps", { method: "POST" });
+    showToast(`${res.checked} Bilder geprüft, ${res.found} mit GPS-Daten aktualisiert.`);
+    await initAndLoadMap();
+  } catch (err) {
+    showToast(err.message, true);
+  }
 });
 
 // Init

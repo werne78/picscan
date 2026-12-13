@@ -655,3 +655,122 @@ input:focus, select:focus, textarea:focus {
   display: flex;
   justify-content: flex-end;
 }
+
+/* Kartensuche (Offline Leaflet + PMTiles MapLibre) */
+.map-meta-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.map-layout {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  align-items: start;
+}
+.map-layout.with-inspector {
+  grid-template-columns: 1fr 370px;
+}
+@media (max-width: 960px) {
+  .map-layout.with-inspector { grid-template-columns: 1fr; }
+}
+
+.map-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.map-canvas {
+  width: 100%;
+  height: 620px;
+  background: #0b1220;
+  position: relative;
+}
+
+.leaflet-container {
+  background: #0b1220 !important;
+  font-family: inherit !important;
+}
+
+.picscan-pin {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 2.5px solid #3b82f6;
+  background: #1e293b;
+  overflow: hidden;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.picscan-pin img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.picscan-cluster {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(59, 130, 246, 0.92);
+  border: 3px solid #93c5fd;
+  color: #fff;
+  font-weight: 700;
+  font-size: 0.9rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+}
+
+.leaflet-tooltip.country-tooltip {
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid #334155;
+  color: #e2e8f0;
+  font-size: 0.8rem;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+/* Personensuche Platzhalter */
+.placeholder-card {
+  text-align: center;
+  padding: 48px 24px;
+}
+.placeholder-icon {
+  width: 76px;
+  height: 76px;
+  margin: 0 auto 16px;
+  border-radius: 50%;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  color: var(--primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.placeholder-features {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  max-width: 820px;
+  margin: 24px auto 0;
+  text-align: left;
+}
+@media (max-width: 780px) {
+  .placeholder-features { grid-template-columns: 1fr; }
+}
+.placeholder-feature {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

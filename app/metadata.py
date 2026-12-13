@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import ExifTags, Image, ImageOps
+
+from app.geocoder import reverse_geocode
 
 try:
     import pillow_heif
@@ -85,6 +87,47 @@ def _clean_str(val: Any) -> str:
     return str(val).replace("\x00", "").strip()
 
 
+def _rational_to_float(val: Any) -> Optional[float]:
+    try:
+        if isinstance(val, tuple) and len(val) == 2:
+            num, den = float(val[0]), float(val[1])
+            return num / den if den != 0 else None
+        return float(val)
+    except Exception:
+        return None
+
+
+def _extract_gps_coords(gps_ifd: Any) -> Tuple[Optional[float], Optional[float]]:
+    """Konvertiert EXIF GPSLatitude/GPSLongitude (DMS) sicher in Dezimalgrad."""
+    if not gps_ifd:
+        return None, None
+
+    def _dms_to_deg(dms: Any, ref: Any) -> Optional[float]:
+        if not dms or len(dms) < 3:
+            return None
+        d = _rational_to_float(dms[0])
+        m = _rational_to_float(dms[1])
+        s = _rational_to_float(dms[2])
+        if d is None or m is None or s is None:
+            return None
+        deg = d + (m / 60.0) + (s / 3600.0)
+        ref_str = _clean_str(ref).upper()
+        if ref_str in {"S", "W"}:
+            deg = -abs(deg)
+        return round(deg, 6)
+
+    # EXIF GPS-Tag-IDs: 1=LatRef, 2=Lat, 3=LonRef, 4=Lon
+    lat = _dms_to_deg(gps_ifd.get(2), gps_ifd.get(1))
+    lon = _dms_to_deg(gps_ifd.get(4), gps_ifd.get(3))
+    if lat is None or lon is None:
+        return None, None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None, None
+    if lat == 0.0 and lon == 0.0:
+        return None, None
+    return lat, lon
+
+
 def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any]:
     """Liest EXIF-Daten, Auflösung und Metadaten-Signale rein lesend aus."""
     stat = file_path.stat()
@@ -98,6 +141,10 @@ def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any
     camera_model = ""
     software = ""
     has_gps = False
+    gps_lat: Optional[float] = None
+    gps_lon: Optional[float] = None
+    geo_city = ""
+    geo_country = ""
     image_format = file_path.suffix.lstrip(".").upper()
 
     try:
@@ -122,7 +169,12 @@ def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any
                 try:
                     gps_ifd = exif.get_ifd(TAG_GPS_IFD)
                     if gps_ifd and len(gps_ifd) > 0:
-                        has_gps = True
+                        gps_lat, gps_lon = _extract_gps_coords(gps_ifd)
+                        has_gps = gps_lat is not None and gps_lon is not None
+                        if has_gps:
+                            geo = reverse_geocode(gps_lat, gps_lon)
+                            geo_city = geo.get("city", "")
+                            geo_country = geo.get("country", "")
                 except Exception:
                     pass
 
@@ -143,6 +195,10 @@ def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any
             "height": 0,
             "camera_model": "",
             "has_gps": False,
+            "gps_lat": None,
+            "gps_lon": None,
+            "geo_city": "",
+            "geo_country": "",
             "metadata": {
                 "format": image_format,
                 "read_error": str(exc),
@@ -192,7 +248,11 @@ def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any
         signals.append("Keine Kamera-EXIF-Daten vorhanden")
 
     if has_gps:
-        signals.append("GPS-Standortdaten vorhanden")
+        loc_text = ", ".join(p for p in (geo_city, geo_country) if p)
+        if loc_text:
+            signals.append(f"GPS-Standort: {loc_text}")
+        else:
+            signals.append("GPS-Standortdaten vorhanden")
 
     if exif_date:
         signals.append(f"EXIF-Aufnahmedatum: {exif_date}")
@@ -209,7 +269,8 @@ def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any
     else:
         summary_parts.append("Kamera-EXIF: keine")
     if has_gps:
-        summary_parts.append("GPS: vorhanden")
+        loc_text = ", ".join(p for p in (geo_city, geo_country) if p)
+        summary_parts.append(f"GPS: {loc_text}" if loc_text else "GPS: vorhanden")
     if software:
         summary_parts.append(f"Software: {software}")
     if signals:
@@ -223,6 +284,10 @@ def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any
         "height": height,
         "camera_model": full_camera,
         "has_gps": has_gps,
+        "gps_lat": gps_lat,
+        "gps_lon": gps_lon,
+        "geo_city": geo_city,
+        "geo_country": geo_country,
         "metadata": {
             "format": image_format,
             "software": software,

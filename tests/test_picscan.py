@@ -21,7 +21,8 @@ from app.copier import (
     preview_video_target_path,
 )
 from app.database import Database
-from app.metadata import extract_image_metadata
+from app.geocoder import reverse_geocode
+from app.metadata import _extract_gps_coords, extract_image_metadata
 from app.scanner import discover_image_files, scan_single_file
 from app.tagger import find_exiftool, write_metadata_to_copy
 
@@ -321,6 +322,59 @@ class TestPicScan(unittest.TestCase):
         self.assertEqual(hits[0]["ai_keywords"], "[]")
         self.assertEqual(db.get_stats()["videos"], 1)
         self.assertEqual(preview_video_target_path(cfg), "2025/2025-08-14_VID_20250814_173210.mp4")
+
+    def test_offline_geocoder_gps_extraction_and_map_items(self) -> None:
+        # 1. EXIF DMS -> Dezimalgrad (München: 48° 8' 6.36" N, 11° 34' 55.2" E)
+        lat, lon = _extract_gps_coords(
+            {1: "N", 2: ((48, 1), (8, 1), (636, 100)), 3: "E", 4: ((11, 1), (34, 1), (552, 10))}
+        )
+        self.assertAlmostEqual(lat, 48.1351, places=3)
+        self.assertAlmostEqual(lon, 11.5820, places=3)
+
+        # 2. 100 % Offline Reverse Geocoding
+        geo = reverse_geocode(lat, lon)
+        self.assertEqual(geo["country"], "Deutschland")
+        self.assertTrue(bool(geo["city"]))
+
+        # 3. Map-Query & FTS5-Suche nach Ortsname/Land
+        db = Database(self.tmp / "geo.db")
+        img = self.src / "munich.jpg"
+        _create_test_image(img)
+        info = scan_single_file(img, self.src)
+        info["exif_date"] = "2025-06-10 15:00:00"
+        img_id, _ = db.upsert_scanned_image(info)
+        db.save_analysis(
+            img_id,
+            ai_category="wichtig",
+            ai_subcategory="Urlaub",
+            ai_confidence=0.95,
+            ai_tag="urlaub",
+            ai_keywords=["Urlaub"],
+            ai_description="Blick über die Stadt.",
+            ai_reason="Urlaubsfoto.",
+            ai_model="test",
+            final_category="wichtig",
+            status="copied",
+        )
+        db.mark_copied(img_id, str(self.dst / "Wichtig" / "2025" / "munich.jpg"), status="copied")
+        db.update_geo(
+            img_id,
+            has_gps=True,
+            gps_lat=lat,
+            gps_lon=lon,
+            geo_city=geo["city"],
+            geo_country=geo["country"],
+        )
+
+        map_data = db.get_map_items(category="wichtig", year="2025", country="Deutschland")
+        self.assertEqual(map_data["total_filtered"], 1)
+        self.assertEqual(map_data["total_with_gps"], 1)
+        self.assertEqual(map_data["items"][0]["geo_country"], "Deutschland")
+
+        # Ortsname & Land sind direkt per FTS5-Schlagwortsuche auffindbar
+        hits, total = db.search_images(query="deutschland")
+        self.assertEqual(total, 1)
+        self.assertEqual(hits[0]["id"], img_id)
 
 
 if __name__ == "__main__":

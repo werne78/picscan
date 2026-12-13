@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
 DATA_DIR: Path = BASE_DIR / "data"
 THUMBNAILS_DIR: Path = DATA_DIR / "thumbnails"
+MAPS_DIR: Path = DATA_DIR / "maps"
 CONFIG_FILE: Path = DATA_DIR / "config.json"
 DB_FILE: Path = DATA_DIR / "picscan.db"
 STATIC_DIR: Path = BASE_DIR / "static"
@@ -131,6 +132,7 @@ class AppConfig(BaseModel):
 def ensure_data_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
+    MAPS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_config() -> AppConfig:

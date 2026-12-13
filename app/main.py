@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from app import __version__
 from app.analyzer import fetch_strata_models
-from app.config import AppConfig, STATIC_DIR, THUMBNAILS_DIR, load_config, save_config
+from app.config import AppConfig, MAPS_DIR, STATIC_DIR, THUMBNAILS_DIR, load_config, save_config
 from app.copier import (
     cleanup_previous_target_copy,
     copy_image_safely,
@@ -44,6 +44,8 @@ async def add_offline_security_headers(request: Request, call_next):
         "style-src 'self' 'unsafe-inline'; "
         "script-src 'self'; "
         "connect-src 'self'; "
+        "worker-src 'self' blob:; "
+        "child-src 'self' blob:; "
         "font-src 'self'; "
         "object-src 'none'; "
         "base-uri 'self';"
@@ -456,6 +458,91 @@ async def search_images(
 @app.get("/api/search/facets")
 async def search_facets() -> Dict[str, Any]:
     return db.get_search_facets()
+
+
+# --- Kartensuche (100 % Offline: GeoJSON-Standard + automatisches PMTiles-Upgrade) ---
+
+
+@app.get("/api/map/config")
+async def get_map_config() -> Dict[str, Any]:
+    """Prüft, ob eine lokale .pmtiles-OSM-Datei in data/maps/ liegt; sonst Offline-GeoJSON-Weltkarte."""
+    MAPS_DIR.mkdir(parents=True, exist_ok=True)
+    pmtiles_files = sorted(MAPS_DIR.glob("*.pmtiles"))
+    if pmtiles_files:
+        chosen = pmtiles_files[0]
+        return {
+            "mode": "pmtiles",
+            "pmtiles_name": chosen.name,
+            "pmtiles_url": f"/api/map/pmtiles/{chosen.name}",
+            "geojson_url": "/static/vendor/world-countries.geojson",
+            "maps_dir": str(MAPS_DIR),
+        }
+    return {
+        "mode": "geojson",
+        "pmtiles_name": "",
+        "pmtiles_url": "",
+        "geojson_url": "/static/vendor/world-countries.geojson",
+        "maps_dir": str(MAPS_DIR),
+    }
+
+
+@app.get("/api/map/pmtiles/{filename}")
+async def serve_pmtiles(filename: str) -> FileResponse:
+    """Liefert eine lokale .pmtiles-Datei mit Range-Request-Support rein lokal aus."""
+    safe_name = Path(filename).name
+    if not safe_name.lower().endswith(".pmtiles"):
+        raise HTTPException(status_code=400, detail="Nur .pmtiles-Dateien erlaubt.")
+    path = (MAPS_DIR / safe_name).resolve()
+    try:
+        path.relative_to(MAPS_DIR.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Ungültiger Dateiname.") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="PMTiles-Datei nicht gefunden.")
+    return FileResponse(str(path), media_type="application/octet-stream")
+
+
+@app.get("/api/map/items")
+async def get_map_items(
+    category: str = Query(default="all"),
+    year: str = Query(default=""),
+    country: str = Query(default=""),
+) -> Dict[str, Any]:
+    return db.get_map_items(category=category, year=year, country=country)
+
+
+@app.post("/api/map/rescan-gps")
+async def rescan_archive_gps() -> Dict[str, Any]:
+    """Liest fehlende EXIF-GPS-Daten & Offline-Ortsnamen für bereits archivierte Bilder nach (rein lesend)."""
+    from app.metadata import extract_image_metadata
+
+    candidates = db.get_archive_items_missing_geo()
+
+    def _process() -> Dict[str, int]:
+        checked = 0
+        found = 0
+        for rec in candidates:
+            target_p = Path(rec["target_path"]) if rec.get("target_path") else None
+            source_p = Path(rec["source_path"]) if rec.get("source_path") else None
+            path = target_p if (target_p and target_p.is_file()) else source_p
+            if not path or not path.is_file():
+                continue
+            checked += 1
+            meta = extract_image_metadata(path, rel_path=rec.get("rel_path") or "")
+            if meta.get("has_gps") and meta.get("gps_lat") is not None and meta.get("gps_lon") is not None:
+                db.update_geo(
+                    int(rec["id"]),
+                    has_gps=True,
+                    gps_lat=meta["gps_lat"],
+                    gps_lon=meta["gps_lon"],
+                    geo_city=meta.get("geo_city", ""),
+                    geo_country=meta.get("geo_country", ""),
+                )
+                found += 1
+        return {"checked": checked, "found": found}
+
+    result = await asyncio.to_thread(_process)
+    return result
 
 
 @app.post("/api/images/{image_id}/tags")

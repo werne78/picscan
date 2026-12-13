@@ -1,6 +1,8 @@
 # Portable runtime & build artifacts
 dist/
 runtime/
+static/vendor/
+app/geo_data/
 
 # Local user data (DB, config, thumbnails)
 data/

@@ -4,6 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PicScan — Lokale KI-Bildsortierung</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet.css" />
+  <link rel="stylesheet" href="/static/vendor/MarkerCluster.css" />
+  <link rel="stylesheet" href="/static/vendor/MarkerCluster.Default.css" />
+  <link rel="stylesheet" href="/static/vendor/maplibre-gl.css" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -24,7 +28,9 @@
 
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="dashboard" role="tab">Dashboard</button>
-      <button class="tab" data-tab="search" role="tab">Suche</button>
+      <button class="tab" data-tab="search" role="tab">Schlagwortsuche</button>
+      <button class="tab" data-tab="map" role="tab">Kartensuche</button>
+      <button class="tab" data-tab="people" role="tab">Personensuche</button>
       <button class="tab" data-tab="settings" role="tab">Einstellungen</button>
     </nav>
 
@@ -206,6 +212,92 @@
           </div>
           <p id="insp-meta" class="small muted" style="margin-top: 10px;"></p>
           <p id="insp-path" class="mono small muted" style="word-break: break-all;"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== KARTENSUCHE ==================== -->
+    <section id="tab-map" class="tab-panel">
+      <div class="card search-bar-card">
+        <div class="search-controls">
+          <select id="map-category">
+            <option value="all">Alle Kategorien</option>
+            <option value="wichtig">Wichtig</option>
+            <option value="unwichtig">Unwichtig</option>
+            <option value="review">Review</option>
+          </select>
+          <select id="map-year">
+            <option value="">Alle Jahre</option>
+          </select>
+          <select id="map-country">
+            <option value="">Alle Länder</option>
+          </select>
+          <button id="btn-map-reset" class="btn btn-secondary">Filter zurücksetzen</button>
+          <button id="btn-map-rescan-gps" class="btn btn-accent" title="Liest GPS-Koordinaten und Offline-Ortsnamen für bereits archivierte Bilder nach">GPS nachscannen</button>
+          <span id="map-mode-badge" class="badge badge-info" style="align-self: center;">Offline-Karte</span>
+        </div>
+        <div class="map-meta-row">
+          <span id="map-summary" class="small muted">Lade Kartendaten…</span>
+          <span id="map-pmtiles-hint" class="small muted"></span>
+        </div>
+      </div>
+
+      <div class="map-layout" id="map-layout">
+        <div class="card map-card">
+          <div id="map-canvas" class="map-canvas"></div>
+        </div>
+
+        <div id="map-inspector" class="card search-inspector hidden">
+          <div class="inspector-header">
+            <strong id="map-insp-title" class="mono">–</strong>
+            <button id="btn-map-insp-close" class="btn btn-secondary small-chip">✕</button>
+          </div>
+          <div class="detail-image-wrap" style="max-height: 280px;">
+            <img id="map-insp-img" alt="Vorschau" />
+          </div>
+          <div class="inspector-actions">
+            <button id="btn-map-insp-reveal" class="btn btn-secondary">Im Explorer anzeigen</button>
+            <span id="map-insp-cat" class="badge">–</span>
+          </div>
+          <p id="map-insp-location" class="small" style="margin-top: 8px; font-weight: 600;"></p>
+          <p id="map-insp-coords" class="mono small muted"></p>
+          <p id="map-insp-meta" class="small muted"></p>
+          <div id="map-insp-tags" class="tag-list-inline" style="margin-top: 8px;"></div>
+          <p id="map-insp-desc" class="small" style="margin-top: 8px;"></p>
+          <p id="map-insp-path" class="mono small muted" style="word-break: break-all; margin-top: 8px;"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== PERSONENSUCHE (PLATZHALTER) ==================== -->
+    <section id="tab-people" class="tab-panel">
+      <div class="card placeholder-card">
+        <div class="placeholder-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="9" cy="8" r="3.5" />
+            <path d="M2.5 19.5c0-3.2 2.9-5.5 6.5-5.5s6.5 2.3 6.5 5.5" />
+            <circle cx="17" cy="9" r="2.5" />
+            <path d="M16.5 14.5c2.6.2 5 1.9 5 4.8" />
+          </svg>
+        </div>
+        <h2>Personensuche — Demnächst verfügbar</h2>
+        <p class="muted" style="max-width: 620px; margin: 8px auto 18px;">
+          Dieser Bereich ist als Platzhalter für die geplante lokale <strong>Gesichts- und Personenerkennung</strong> vorbereitet.
+          Alle Berechnungen werden wie gewohnt 100 % offline auf deinem Rechner stattfinden.
+        </p>
+        <div class="placeholder-features">
+          <div class="placeholder-feature">
+            <strong>Lokales Gesichts-Clustering</strong>
+            <span class="small muted">Automatische Gruppierung wiederkehrender Gesichter über das gesamte Zielarchiv.</span>
+          </div>
+          <div class="placeholder-feature">
+            <strong>Personen benennen &amp; filtern</strong>
+            <span class="small muted">Namen einmal vergeben und alle Fotos mit bestimmten Personen oder Gruppen sofort finden.</span>
+          </div>
+          <div class="placeholder-feature">
+            <strong>Altersübergreifend</strong>
+            <span class="small muted">Zusammenführen von Altersstufen (Baby, Kind, Jugendlicher, Erwachsener) pro Person.</span>
+          </div>
         </div>
       </div>
     </section>
@@ -504,6 +596,10 @@
     </section>
   </main>
 
+  <script src="/static/vendor/leaflet.js"></script>
+  <script src="/static/vendor/leaflet.markercluster.js"></script>
+  <script src="/static/vendor/maplibre-gl.js"></script>
+  <script src="/static/vendor/pmtiles.js"></script>
   <script src="/static/app.js" type="module"></script>
 </body>
 </html>

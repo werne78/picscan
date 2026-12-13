@@ -59,6 +59,10 @@ class Database:
                     height INTEGER NOT NULL DEFAULT 0,
                     camera_model TEXT NOT NULL DEFAULT '',
                     has_gps INTEGER NOT NULL DEFAULT 0,
+                    gps_lat REAL,
+                    gps_lon REAL,
+                    geo_city TEXT NOT NULL DEFAULT '',
+                    geo_country TEXT NOT NULL DEFAULT '',
                     metadata_json TEXT NOT NULL DEFAULT '{}',
                     thumbnail_name TEXT NOT NULL DEFAULT '',
 
@@ -117,6 +121,15 @@ class Database:
                 conn.execute("ALTER TABLE images ADD COLUMN ai_description TEXT NOT NULL DEFAULT ''")
             if "tags_written" not in existing_cols:
                 conn.execute("ALTER TABLE images ADD COLUMN tags_written INTEGER NOT NULL DEFAULT 0")
+            if "gps_lat" not in existing_cols:
+                conn.execute("ALTER TABLE images ADD COLUMN gps_lat REAL")
+            if "gps_lon" not in existing_cols:
+                conn.execute("ALTER TABLE images ADD COLUMN gps_lon REAL")
+            if "geo_city" not in existing_cols:
+                conn.execute("ALTER TABLE images ADD COLUMN geo_city TEXT NOT NULL DEFAULT ''")
+            if "geo_country" not in existing_cols:
+                conn.execute("ALTER TABLE images ADD COLUMN geo_country TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_images_gps ON images(has_gps, gps_lat, gps_lon)")
 
             # FTS-Index initial befüllen, falls Bilder existieren aber FTS leer ist
             img_count = int(conn.execute("SELECT COUNT(*) FROM images").fetchone()[0])
@@ -138,13 +151,17 @@ class Database:
         row = conn.execute(
             """
             SELECT id, file_name, ai_keywords, ai_description, ai_reason,
-                   ai_subcategory, ai_tag, camera_model, exif_date
+                   ai_subcategory, ai_tag, camera_model, exif_date,
+                   geo_city, geo_country
             FROM images WHERE id = ?
             """,
             (image_id,),
         ).fetchone()
         conn.execute("DELETE FROM images_fts WHERE rowid = ?", (image_id,))
         if row is not None:
+            kw_text = self._keywords_to_search_text(row["ai_keywords"])
+            geo_text = " ".join(p for p in (row["geo_city"], row["geo_country"]) if p)
+            combined_kw = f"{kw_text} {geo_text}".strip()
             conn.execute(
                 """
                 INSERT INTO images_fts (
@@ -155,7 +172,7 @@ class Database:
                 (
                     row["id"],
                     row["file_name"],
-                    self._keywords_to_search_text(row["ai_keywords"]),
+                    combined_kw,
                     row["ai_description"],
                     row["ai_reason"],
                     row["ai_subcategory"],
@@ -170,11 +187,15 @@ class Database:
         rows = conn.execute(
             """
             SELECT id, file_name, ai_keywords, ai_description, ai_reason,
-                   ai_subcategory, ai_tag, camera_model, exif_date
+                   ai_subcategory, ai_tag, camera_model, exif_date,
+                   geo_city, geo_country
             FROM images
             """
         ).fetchall()
         for row in rows:
+            kw_text = self._keywords_to_search_text(row["ai_keywords"])
+            geo_text = " ".join(p for p in (row["geo_city"], row["geo_country"]) if p)
+            combined_kw = f"{kw_text} {geo_text}".strip()
             conn.execute(
                 """
                 INSERT INTO images_fts (
@@ -185,7 +206,7 @@ class Database:
                 (
                     row["id"],
                     row["file_name"],
-                    self._keywords_to_search_text(row["ai_keywords"]),
+                    combined_kw,
                     row["ai_description"],
                     row["ai_reason"],
                     row["ai_subcategory"],
@@ -212,7 +233,8 @@ class Database:
                     UPDATE images SET
                         rel_path = ?, file_name = ?, file_ext = ?, file_size = ?,
                         sha256 = ?, mtime_iso = ?, exif_date = ?, width = ?, height = ?,
-                        camera_model = ?, has_gps = ?, metadata_json = ?, thumbnail_name = ?,
+                        camera_model = ?, has_gps = ?, gps_lat = ?, gps_lon = ?,
+                        geo_city = ?, geo_country = ?, metadata_json = ?, thumbnail_name = ?,
                         status = 'pending', error_message = '', updated_at = ?
                     WHERE id = ?
                     """,
@@ -228,12 +250,17 @@ class Database:
                         data.get("height", 0),
                         data.get("camera_model", ""),
                         1 if data.get("has_gps") else 0,
+                        data.get("gps_lat"),
+                        data.get("gps_lon"),
+                        data.get("geo_city", ""),
+                        data.get("geo_country", ""),
                         json.dumps(data.get("metadata", {}), ensure_ascii=False),
                         data.get("thumbnail_name", ""),
                         now,
                         row["id"],
                     ),
                 )
+                self._sync_fts_in_conn(conn, int(row["id"]))
                 return int(row["id"]), False
 
             cur = conn.execute(
@@ -241,8 +268,9 @@ class Database:
                 INSERT INTO images (
                     source_path, rel_path, file_name, file_ext, file_size, sha256,
                     mtime_iso, exif_date, width, height, camera_model, has_gps,
+                    gps_lat, gps_lon, geo_city, geo_country,
                     metadata_json, thumbnail_name, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
                 (
                     data["source_path"],
@@ -257,6 +285,10 @@ class Database:
                     data.get("height", 0),
                     data.get("camera_model", ""),
                     1 if data.get("has_gps") else 0,
+                    data.get("gps_lat"),
+                    data.get("gps_lon"),
+                    data.get("geo_city", ""),
+                    data.get("geo_country", ""),
                     json.dumps(data.get("metadata", {}), ensure_ascii=False),
                     data.get("thumbnail_name", ""),
                     now,
@@ -471,9 +503,10 @@ class Database:
                 INSERT INTO images (
                     source_path, rel_path, file_name, file_ext, file_size, sha256,
                     mtime_iso, exif_date, width, height, camera_model, has_gps,
+                    gps_lat, gps_lon, geo_city, geo_country,
                     metadata_json, thumbnail_name, status, final_category, target_path,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'catalog_pending', ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'catalog_pending', ?, ?, ?, ?)
                 """,
                 (
                     path_str,
@@ -488,6 +521,10 @@ class Database:
                     data.get("height", 0),
                     data.get("camera_model", ""),
                     1 if data.get("has_gps") else 0,
+                    data.get("gps_lat"),
+                    data.get("gps_lon"),
+                    data.get("geo_city", ""),
+                    data.get("geo_country", ""),
                     json.dumps(data.get("metadata", {}), ensure_ascii=False),
                     data.get("thumbnail_name", ""),
                     inferred_category,
@@ -806,4 +843,110 @@ class Database:
             "years": years,
             "total_images": total_images,
             "total_videos": total_videos,
+        }
+
+    def update_geo(
+        self,
+        image_id: int,
+        *,
+        has_gps: bool,
+        gps_lat: Optional[float],
+        gps_lon: Optional[float],
+        geo_city: str,
+        geo_country: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE images
+                SET has_gps = ?, gps_lat = ?, gps_lon = ?, geo_city = ?, geo_country = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (1 if has_gps else 0, gps_lat, gps_lon, geo_city, geo_country, _utc_now(), image_id),
+            )
+            self._sync_fts_in_conn(conn, image_id)
+
+    def get_archive_items_missing_geo(self) -> List[Dict[str, Any]]:
+        """Liefert alle kopierten Archiv-Bilder, deren GPS-Koordinaten noch nicht eingelesen wurden."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, target_path, source_path, rel_path, final_category
+                FROM images
+                WHERE target_path != '' AND status != 'duplicate'
+                  AND final_category != 'video'
+                  AND gps_lat IS NULL
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_map_items(
+        self,
+        *,
+        category: str = "all",
+        year: str = "",
+        country: str = "",
+    ) -> Dict[str, Any]:
+        """Liefert alle georeferenzierten Bilder des permanenten Zielordner-Archivs für die Kartensuche."""
+        with self._connect() as conn:
+            total_archive = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM images WHERE target_path != '' AND status != 'duplicate'"
+                ).fetchone()[0]
+            )
+            all_geo_rows = conn.execute(
+                """
+                SELECT id, file_name, thumbnail_name, final_category, ai_category,
+                       exif_date, mtime_iso, gps_lat, gps_lon, geo_city, geo_country,
+                       ai_keywords, ai_description, ai_reason, target_path, source_path,
+                       tags_written, width, height, camera_model
+                FROM images
+                WHERE target_path != '' AND status != 'duplicate'
+                  AND gps_lat IS NOT NULL AND gps_lon IS NOT NULL
+                ORDER BY
+                    CASE WHEN exif_date != '' THEN exif_date ELSE mtime_iso END DESC,
+                    id DESC
+                """
+            ).fetchall()
+
+        country_counts: Dict[str, int] = {}
+        year_counts: Dict[str, int] = {}
+        filtered: List[Dict[str, Any]] = []
+
+        for r in all_geo_rows:
+            item = dict(r)
+            c_name = (item.get("geo_country") or "").strip()
+            if c_name:
+                country_counts[c_name] = country_counts.get(c_name, 0) + 1
+            dt_str = item.get("exif_date") or item.get("mtime_iso") or ""
+            yr = dt_str[:4]
+            if yr.isdigit():
+                year_counts[yr] = year_counts.get(yr, 0) + 1
+
+            if category and category != "all":
+                if category == "review":
+                    if (item.get("final_category") or "") != "review":
+                        continue
+                elif (item.get("final_category") or "") != category:
+                    continue
+            if year.strip() and yr != year.strip():
+                continue
+            if country.strip() and c_name.lower() != country.strip().lower():
+                continue
+            filtered.append(item)
+
+        return {
+            "items": filtered,
+            "total_filtered": len(filtered),
+            "total_with_gps": len(all_geo_rows),
+            "total_archive": total_archive,
+            "countries": [
+                {"country": k, "count": v}
+                for k, v in sorted(country_counts.items(), key=lambda x: (-x[1], x[0]))
+            ],
+            "years": [
+                {"year": k, "count": v}
+                for k, v in sorted(year_counts.items(), key=lambda x: x[0], reverse=True)
+            ],
         }

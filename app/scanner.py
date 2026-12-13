@@ -142,6 +142,10 @@ def scan_single_file(file_path: Path, source_root: Path) -> Dict:
             "height": 0,
             "camera_model": "",
             "has_gps": False,
+            "gps_lat": None,
+            "gps_lon": None,
+            "geo_city": "",
+            "geo_country": "",
             "metadata": {
                 "media_type": "video",
                 "format": resolved.suffix.lstrip(".").upper(),

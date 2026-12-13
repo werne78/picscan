@@ -118,7 +118,7 @@ try {
     }
 
     # 5. Anwendungsdateien kopieren (falls Ziel != Quellordner)
-    Write-Host "[6/6] Kopiere PicScan-Anwendungsdateien..." -ForegroundColor Yellow
+    Write-Host "[6/7] Kopiere PicScan-Anwendungsdateien..." -ForegroundColor Yellow
     $ResolvedSrc = (Resolve-Path $ScriptRoot).Path.TrimEnd('\')
     $ResolvedDst = (Resolve-Path $TargetDir).Path.TrimEnd('\')
     if ($ResolvedSrc -ine $ResolvedDst) {
@@ -130,8 +130,54 @@ try {
         Copy-Item -Path (Join-Path $ScriptRoot "requirements.txt") -Destination $TargetDir -Force
     }
 
+    # 6. Offline-Karten- & Geo-Assets laden (Leaflet, MarkerCluster, MapLibre, PMTiles, Natural Earth, GeoNames)
+    Write-Host "[7/7] Lade Offline-Karten- & Geo-Assets..." -ForegroundColor Yellow
+    $VendorDir = Join-Path $TargetDir "static\vendor"
+    $GeoDataDir = Join-Path $TargetDir "app\geo_data"
+    New-Item -ItemType Directory -Force -Path $VendorDir, $GeoDataDir | Out-Null
+
+    $VendorAssets = @(
+        @{ Url = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"; File = "leaflet.js" },
+        @{ Url = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"; File = "leaflet.css" },
+        @{ Url = "https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"; File = "leaflet.markercluster.js" },
+        @{ Url = "https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css"; File = "MarkerCluster.css" },
+        @{ Url = "https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"; File = "MarkerCluster.Default.css" },
+        @{ Url = "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"; File = "maplibre-gl.js" },
+        @{ Url = "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css"; File = "maplibre-gl.css" },
+        @{ Url = "https://unpkg.com/pmtiles@3.2.0/dist/pmtiles.js"; File = "pmtiles.js" }
+    )
+    foreach ($asset in $VendorAssets) {
+        $dstFile = Join-Path $VendorDir $asset.File
+        if (-not (Test-Path $dstFile)) {
+            try { curl.exe -fsSL $asset.Url -o $dstFile } catch {}
+        }
+    }
+
+    $GeoJsonTarget = Join-Path $VendorDir "world-countries.geojson"
+    if (-not (Test-Path $GeoJsonTarget)) {
+        $RawGeo = Join-Path $TempDir "ne_50m_countries.geojson"
+        try {
+            curl.exe -fsSL "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson" -o $RawGeo
+            if (Test-Path $RawGeo) {
+                & $PythonExe -c "import json; from pathlib import Path; d=json.loads(Path(r'$RawGeo').read_text(encoding='utf-8')); rc=lambda o: [round(x,2) for x in o] if (isinstance(o,list) and o and isinstance(o[0],(int,float))) else ([rc(x) for x in o] if isinstance(o,list) else o); feats=[{'type':'Feature','properties':{'name':f.get('properties',{}).get('NAME_DE') or f.get('properties',{}).get('NAME') or '','iso':f.get('properties',{}).get('ISO_A2') or ''},'geometry':{'type':f['geometry']['type'],'coordinates':rc(f['geometry']['coordinates'])}} for f in d.get('features',[])]; Path(r'$GeoJsonTarget').write_text(json.dumps({'type':'FeatureCollection','features':feats},separators=(',',':'),ensure_ascii=False),encoding='utf-8')"
+            }
+        } catch {}
+    }
+
+    $CitiesTarget = Join-Path $GeoDataDir "cities.tsv.gz"
+    if (-not (Test-Path $CitiesTarget)) {
+        $CitiesZip = Join-Path $TempDir "cities15000.zip"
+        try {
+            curl.exe -fsSL "https://download.geonames.org/export/dump/cities15000.zip" -o $CitiesZip
+            if (Test-Path $CitiesZip) {
+                & $PythonExe -c "import gzip, zipfile; from pathlib import Path; zf=zipfile.ZipFile(r'$CitiesZip'); out=gzip.open(r'$CitiesTarget','wt',encoding='utf-8'); [out.write('\t'.join((p[1].strip(),p[8].strip(),p[4].strip(),p[5].strip(),p[14].strip() or '0'))+'\n') for p in (r.decode('utf-8','replace').split('\t') for r in zf.open('cities15000.txt')) if len(p)>=15 and p[1].strip()]; out.close(); zf.close()"
+            }
+        } catch {}
+    }
+
     # Lokales data-Verzeichnis vorbereiten
     New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "data\thumbnails") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "data\maps") | Out-Null
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
