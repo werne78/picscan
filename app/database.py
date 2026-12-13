@@ -639,9 +639,26 @@ class Database:
             )
             return int(cur.rowcount)
 
-    def reset_all_to_pending(self) -> int:
-        """Setzt alle Bilder im Index auf 'pending' für eine vollständige Neuanalyse zurück."""
+    def reset_all_to_pending(self, only_source_paths: Optional[set[str]] = None) -> int:
+        """Setzt Bilder des aktuellen Input-Ordners auf 'pending' zurück (Archiv anderer Ordner bleibt erhalten)."""
         with self._connect() as conn:
+            if only_source_paths is not None:
+                rows = conn.execute(
+                    "SELECT id, source_path FROM images WHERE status != 'duplicate'"
+                ).fetchall()
+                ids = [int(r["id"]) for r in rows if r["source_path"] in only_source_paths]
+                now = _utc_now()
+                for img_id in ids:
+                    conn.execute(
+                        """
+                        UPDATE images
+                        SET status = 'pending', reviewed_manually = 0, error_message = '', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, img_id),
+                    )
+                return len(ids)
+
             cur = conn.execute(
                 """
                 UPDATE images
@@ -653,9 +670,14 @@ class Database:
             return int(cur.rowcount)
 
     def prune_missing_sources(self, valid_source_paths: set[str]) -> int:
-        """Entfernt Index-Einträge, deren Originaldatei nicht mehr im aktuellen Quellordner liegt."""
+        """
+        Entfernt nur NICHT kopierte Index-Einträge, deren Originaldatei nicht mehr im aktuellen
+        Eingangsordner liegt. Bereits kopierte/katalogisierte Ziel-Einträge bleiben dauerhaft erhalten!
+        """
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, source_path FROM images").fetchall()
+            rows = conn.execute(
+                "SELECT id, source_path FROM images WHERE target_path = ''"
+            ).fetchall()
             to_delete = [int(r["id"]) for r in rows if r["source_path"] not in valid_source_paths]
             for img_id in to_delete:
                 conn.execute("DELETE FROM images WHERE id = ?", (img_id,))
@@ -677,8 +699,8 @@ class Database:
         limit: int = 80,
         offset: int = 0,
     ) -> tuple[List[Dict[str, Any]], int]:
-        """Schnelle Volltext- & Schlagwortsuche über SQLite FTS5 + Facettenfilter."""
-        where_clauses: List[str] = ["i.status != 'duplicate'"]
+        """Schnelle Volltext- & Schlagwortsuche über den permanenten Zielordner-Gesamtindex (SQLite FTS5)."""
+        where_clauses: List[str] = ["i.target_path != ''", "i.status != 'duplicate'"]
         params: List[Any] = []
         join_sql = ""
 
@@ -733,13 +755,13 @@ class Database:
             return [dict(r) for r in rows], total
 
     def get_search_facets(self, top_n: int = 35) -> Dict[str, Any]:
-        """Liefert die häufigsten Schlagworte und verfügbaren Jahre für schnelle Filter-Chips."""
+        """Liefert die häufigsten Schlagworte, Jahre und Gesamtbestände des permanenten Zielordner-Index."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT ai_keywords, exif_date, mtime_iso, final_category
                 FROM images
-                WHERE status != 'duplicate'
+                WHERE target_path != '' AND status != 'duplicate'
                 """
             ).fetchall()
 

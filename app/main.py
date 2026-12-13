@@ -401,13 +401,19 @@ async def get_thumbnail(thumb_name: str) -> FileResponse:
 
 @app.get("/api/images/{image_id}/preview")
 async def get_full_preview(image_id: int) -> Response:
-    """Liefert eine gedrehte, bildschirmgroße JPEG-Vorschau aus dem Original (rein lesend)."""
+    """Liefert eine gedrehte, bildschirmgroße JPEG-Vorschau (bevorzugt Zielkopie, sonst Original — rein lesend)."""
     rec = db.get_image(image_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Bild nicht gefunden.")
-    src = Path(rec["source_path"])
-    if not src.is_file():
-        raise HTTPException(status_code=404, detail="Originaldatei nicht mehr vorhanden.")
+    target_candidate = Path(rec["target_path"]) if rec.get("target_path") else None
+    source_candidate = Path(rec["source_path"]) if rec.get("source_path") else None
+    src = (
+        target_candidate
+        if target_candidate and target_candidate.is_file()
+        else source_candidate
+    )
+    if not src or not src.is_file():
+        raise HTTPException(status_code=404, detail="Bilddatei nicht mehr vorhanden.")
 
     def _render_preview() -> bytes:
         from PIL import Image, ImageOps

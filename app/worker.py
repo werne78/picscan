@@ -10,7 +10,12 @@ from typing import Any, Dict, List, Optional, Set
 
 from app.analyzer import analyze_image_with_strata, fetch_strata_models
 from app.config import AppConfig, load_config
-from app.copier import cleanup_previous_target_copy, copy_image_safely, copy_video_safely
+from app.copier import (
+    cleanup_previous_target_copy,
+    copy_image_safely,
+    copy_video_safely,
+    resolve_video_target_root,
+)
 from app.database import Database
 from app.scanner import discover_image_files, is_video_file, scan_single_file
 from app.tagger import write_metadata_to_copy
@@ -486,7 +491,7 @@ class ProcessingWorker:
                 self._broadcast("status")
 
         removed_count = self.db.prune_missing_sources(valid_paths)
-        reset_count = self.db.reset_all_to_pending() if force_reanalyze else 0
+        reset_count = self.db.reset_all_to_pending(only_source_paths=valid_paths) if force_reanalyze else 0
 
         self.state = "idle"
         self.phase_message = (
@@ -575,6 +580,40 @@ class ProcessingWorker:
 
                 if idx % 10 == 0 or idx == len(files):
                     self._broadcast("status")
+
+            # Auch bereits vorhandene Videos im Video-Zielordner direkt in den permanenten Suchindex aufnehmen
+            if cfg.include_videos:
+                try:
+                    video_root = resolve_video_target_root(cfg)
+                    if video_root.is_dir():
+                        vid_files = await asyncio.to_thread(
+                            discover_image_files, video_root, None, include_videos=True
+                        )
+                        for vpath in vid_files:
+                            if not is_video_file(vpath):
+                                continue
+                            if self.db.find_by_target_or_source_path(str(vpath.resolve())) is not None:
+                                continue
+                            vinfo = await asyncio.to_thread(scan_single_file, vpath, video_root)
+                            vid_id, _ = self.db.upsert_output_catalog_image(
+                                vinfo, inferred_category="video"
+                            )
+                            self.db.save_analysis(
+                                vid_id,
+                                ai_category="video",
+                                ai_subcategory="Video",
+                                ai_confidence=1.0,
+                                ai_tag="video",
+                                ai_keywords=[],
+                                ai_description="",
+                                ai_reason="Video direkt im Video-Zielordner katalogisiert.",
+                                ai_model="video-transfer",
+                                final_category="video",
+                                status="copied",
+                            )
+                            self.db.mark_copied(vid_id, str(vpath.resolve()), status="copied", tags_written=False)
+                except Exception:
+                    pass
 
             pending = self.db.get_catalog_pending_images()
             self._total_this_run = len(pending)

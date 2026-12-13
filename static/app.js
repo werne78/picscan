@@ -230,7 +230,6 @@ async function applySourceDirAndRescan(newPath) {
     return;
   }
   $("dash-source-dir").value = cleaned;
-  $("cfg-source-dir").value = cleaned;
 
   const payload = { ...(currentConfig || {}), source_dir: cleaned };
   const saved = await api("/api/config", {
@@ -562,7 +561,6 @@ async function loadConfig() {
   currentConfig = data.config;
   const c = currentConfig;
 
-  $("cfg-source-dir").value = c.source_dir || "";
   $("dash-source-dir").value = c.source_dir || "";
   $("cfg-target-dir").value = c.target_dir || "";
   $("cfg-video-target-dir").value = c.video_target_dir || "";
@@ -733,9 +731,7 @@ document.querySelectorAll("[data-pick]").forEach((btn) => {
         method: "POST",
         body: JSON.stringify({
           title:
-            btn.dataset.pick === "cfg-source-dir"
-              ? "Quellordner wählen"
-              : btn.dataset.pick === "cfg-video-target-dir"
+            btn.dataset.pick === "cfg-video-target-dir"
               ? "Separaten Video-Zielordner wählen"
               : "Zielordner wählen",
           initial_dir: targetInput.value,
@@ -752,7 +748,7 @@ $("settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const payload = {
     ...(currentConfig || {}),
-    source_dir: $("cfg-source-dir").value.trim(),
+    source_dir: $("dash-source-dir").value.trim() || (currentConfig?.source_dir || ""),
     target_dir: $("cfg-target-dir").value.trim(),
     video_target_dir: $("cfg-video-target-dir").value.trim(),
     category_names: {

@@ -211,11 +211,24 @@ class TestPicScan(unittest.TestCase):
             final_category="wichtig",
             status="copied",
         )
+        db.mark_copied(img_id, str(self.dst / "Wichtig" / "2024" / "strand_urlaub.jpg"), status="copied")
 
-        # Volltextsuche per Prefix-Match
+        # Volltextsuche per Prefix-Match (nur kopierte Ziel-Einträge)
         hits, total = db.search_images(query="sonnenunterg hund", category="wichtig", year="2024")
         self.assertEqual(total, 1)
         self.assertEqual(hits[0]["id"], img_id)
+
+        # Wechsel des Eingangsordners darf kopierte Archiv-Einträge niemals löschen
+        img_uncopied = self.src / "offen.jpg"
+        _create_test_image(img_uncopied)
+        id_uncopied, _ = db.upsert_scanned_image(scan_single_file(img_uncopied, self.src))
+        # Unkopiertes Bild taucht noch nicht im Ziel-Suchindex auf
+        _, total_before_prune = db.search_images(category="all")
+        self.assertEqual(total_before_prune, 1)
+        pruned = db.prune_missing_sources(set())
+        self.assertEqual(pruned, 1)
+        self.assertIsNone(db.get_image(id_uncopied))
+        self.assertIsNotNone(db.get_image(img_id))
 
         facets = db.get_search_facets()
         tag_names = [t["tag"] for t in facets["tags"]]
@@ -301,6 +314,7 @@ class TestPicScan(unittest.TestCase):
             final_category="video",
             status="copied",
         )
+        db.mark_copied(vid_id, str(copied_vid), status="copied", tags_written=False)
         hits, total = db.search_images(category="video", year="2024")
         self.assertEqual(total, 1)
         self.assertEqual(hits[0]["final_category"], "video")
