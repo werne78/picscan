@@ -89,6 +89,7 @@ class ProcessingWorker:
             "discovered_total": self._discovered_total,
             "scanned_count": self._scanned_count,
             "processed_this_run": self._processed_this_run,
+            "total_this_run": self._total_this_run,
             "images_per_min": images_per_min,
             "eta_seconds": eta_seconds,
             "stats": stats,
@@ -395,6 +396,9 @@ class ProcessingWorker:
         errors = 0
 
         self.state = "copying"
+        self._started_at = time.monotonic()
+        self._processed_this_run = 0
+        self._total_this_run = len(items)
         self.phase_message = f"Kopiere {len(items)} klassifizierte Bilder..."
         self._broadcast("status")
 
@@ -434,6 +438,9 @@ class ProcessingWorker:
             except Exception as exc:
                 self.db.mark_error(img_id, str(exc))
                 errors += 1
+            self._processed_this_run = seq
+            if seq % 5 == 0 or seq == len(items):
+                self._broadcast("progress")
 
         self.state = "completed"
         self.phase_message = f"Kopieren abgeschlossen ({copied} kopiert, {errors} Fehler)."
@@ -451,6 +458,12 @@ class ProcessingWorker:
 
         self.state = "scanning"
         self.last_error = ""
+        self._started_at = 0.0
+        self._processed_this_run = 0
+        self._total_this_run = 0
+        self._discovered_total = 0
+        self._scanned_count = 0
+        self.current_item = None
         self.phase_message = "Lese Input-Verzeichnis neu ein..."
         self._broadcast("status")
 
@@ -495,6 +508,9 @@ class ProcessingWorker:
         reset_count = self.db.reset_all_to_pending(only_source_paths=valid_paths) if force_reanalyze else 0
 
         self.state = "idle"
+        self._processed_this_run = 0
+        self._total_this_run = 0
+        self._started_at = 0.0
         self.phase_message = (
             f"Input-Verzeichnis eingelesen: {len(files)} Bilder "
             f"({new_count} neu, {removed_count} entfernt"

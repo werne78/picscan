@@ -142,11 +142,30 @@ function renderStatus(snap) {
   $("worker-state-title").textContent = stateLabels[snap.state] || snap.state;
   $("worker-phase").textContent = snap.phase_message || "";
 
-  const total = stats.total || 0;
-  const done = total - (stats.pending || 0);
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  let pct = 0;
+  let progressLabel = "0 %";
+  if (snap.state === "scanning") {
+    const disc = snap.discovered_total || 0;
+    const sc = snap.scanned_count || 0;
+    pct = disc > 0 ? Math.min(100, Math.round((sc / disc) * 100)) : 0;
+    progressLabel = disc > 0 ? `${pct} % (${sc}/${disc} eingelesen)` : "0 %";
+  } else if (["analyzing", "copying", "paused"].includes(snap.state)) {
+    const runTotal = snap.total_this_run || 0;
+    const runDone = snap.processed_this_run || 0;
+    pct = runTotal > 0 ? Math.min(100, Math.round((runDone / runTotal) * 100)) : 0;
+    progressLabel = runTotal > 0 ? `${pct} % (${runDone}/${runTotal})` : "0 %";
+  } else if (snap.state === "completed") {
+    const runTotal = snap.total_this_run || 0;
+    const runDone = snap.processed_this_run || 0;
+    pct = 100;
+    progressLabel = runTotal > 0 ? `100 % (${runDone}/${runTotal})` : "100 %";
+  } else {
+    const pendingCount = stats.pending || 0;
+    pct = 0;
+    progressLabel = pendingCount > 0 ? `0 % (0/${pendingCount} offen)` : "0 %";
+  }
   $("progress-fill").style.width = `${pct}%`;
-  $("progress-percent").textContent = `${pct} % (${done}/${total})`;
+  $("progress-percent").textContent = progressLabel;
   $("progress-speed").textContent = `${snap.images_per_min || 0} Bilder/Min.`;
   $("progress-eta").textContent = formatEta(snap.eta_seconds);
 
@@ -193,6 +212,9 @@ function renderStatus(snap) {
     $("live-confidence").textContent = item.ai_confidence
       ? `Konfidenz: ${Math.round(item.ai_confidence * 100)} %`
       : "";
+  } else {
+    $("live-empty").classList.remove("hidden");
+    $("live-preview").classList.add("hidden");
   }
 }
 
