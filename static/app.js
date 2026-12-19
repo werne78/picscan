@@ -455,6 +455,7 @@ function renderReviewList() {
     const name = document.createElement("div");
     name.className = "review-item-name";
     name.textContent = item.file_name;
+    name.title = item.file_name;
 
     const sub = document.createElement("div");
     sub.className = "review-item-sub";
@@ -978,6 +979,7 @@ function buildPhotoCard(item) {
   const title = document.createElement("div");
   title.className = "photo-card-title";
   title.textContent = item.file_name;
+  title.title = item.file_name;
 
   const metaRow = document.createElement("div");
   metaRow.className = "review-item-sub";

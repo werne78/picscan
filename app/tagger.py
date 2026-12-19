@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -92,9 +93,10 @@ def write_metadata_to_copy(
     if not clean_kws and not clean_desc:
         return True, "Keine Schlagworte/Beschreibung vorhanden."
 
-    # ExifTool-Argumente (UTF-8 für Umlaute, -P erhält Zeitstempel, -overwrite_original nur auf der Kopie)
-    args: List[str] = [
-        str(exe),
+    # ExifTool-Argumente über UTF-8-Argfile (-@) übergeben:
+    # Auf Windows kommen CLI-Argumente in der ANSI-Codepage (cp1252) an und zerstören Umlaute (ä/ö/ü/ß)
+    # bei -charset utf8. Eine UTF-8-Argfile garantiert 100 % verlustfreie Umlaute & Unicode-Pfade.
+    arg_lines: List[str] = [
         "-overwrite_original",
         "-P",
         "-charset",
@@ -109,29 +111,57 @@ def write_metadata_to_copy(
     ]
 
     for kw in clean_kws:
-        args.append(f"-XMP-dc:Subject+={kw}")
-        args.append(f"-IPTC:Keywords+={kw}")
+        safe_kw = kw.replace("\r", " ").replace("\n", " ").strip()
+        if safe_kw:
+            arg_lines.append(f"-XMP-dc:Subject+={safe_kw}")
+            arg_lines.append(f"-IPTC:Keywords+={safe_kw}")
 
     if clean_kws:
         # Windows Explorer liest EXIF:XPKeywords (Semikolon-separiert) nativ als „Markierungen“
-        args.append(f"-EXIF:XPKeywords={'; '.join(clean_kws)}")
+        xp_joined = "; ".join(k.replace("\r", " ").replace("\n", " ").strip() for k in clean_kws if k.strip())
+        arg_lines.append(f"-EXIF:XPKeywords={xp_joined}")
 
     if clean_desc:
-        args.append(f"-XMP-dc:Description={clean_desc}")
-        args.append(f"-IPTC:Caption-Abstract={clean_desc}")
-        args.append(f"-EXIF:ImageDescription={clean_desc}")
-        args.append(f"-EXIF:XPComment={clean_desc}")
+        safe_desc = " ".join(clean_desc.splitlines()).strip()
+        arg_lines.append(f"-XMP-dc:Description={safe_desc}")
+        arg_lines.append(f"-IPTC:Caption-Abstract={safe_desc}")
+        arg_lines.append(f"-EXIF:ImageDescription={safe_desc}")
+        arg_lines.append(f"-EXIF:XPComment={safe_desc}")
 
-    args.append(str(tgt))
+    arg_lines.append(str(tgt))
 
+    argfile_path: Optional[Path] = None
     try:
-        kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 30}
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix="picscan_et_",
+            suffix=".args",
+            delete=False,
+        ) as tf:
+            tf.write("\n".join(arg_lines) + "\n")
+            argfile_path = Path(tf.name)
+
+        kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 30,
+        }
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        proc = subprocess.run(args, **kwargs)
+        proc = subprocess.run([str(exe), "-@", str(argfile_path)], **kwargs)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             return False, f"ExifTool-Fehler: {err[:250]}"
         return True, "OK"
     except Exception as exc:
         return False, f"ExifTool-Ausnahme: {exc}"
+    finally:
+        if argfile_path is not None:
+            try:
+                argfile_path.unlink(missing_ok=True)
+            except Exception:
+                pass
