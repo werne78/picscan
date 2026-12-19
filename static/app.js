@@ -132,7 +132,7 @@ function renderStatus(snap) {
   const stateLabels = {
     idle: "Bereit",
     scanning: "Scanne Ordner…",
-    analyzing: "KI analysiert Bilder…",
+    analyzing: "Verarbeite Medien…",
     copying: "Kopiere Dateien…",
     paused: "Pausiert",
     completed: "Abgeschlossen",
@@ -166,7 +166,7 @@ function renderStatus(snap) {
   }
   $("progress-fill").style.width = `${pct}%`;
   $("progress-percent").textContent = progressLabel;
-  $("progress-speed").textContent = `${snap.images_per_min || 0} Bilder/Min.`;
+  $("progress-speed").textContent = `${snap.images_per_min || 0} Medien/Min.`;
   $("progress-eta").textContent = formatEta(snap.eta_seconds);
 
   lastWorkerState = snap.state || "idle";
@@ -269,7 +269,7 @@ async function applySourceDirAndRescan(newPath) {
   });
   renderStatus(res.status);
   showToast(
-    `Eingangsordner eingelesen: ${res.result.found} Bilder (${res.result.new} neu, ${res.result.removed} entfernt).`
+    `Eingangsordner eingelesen: ${res.result.found} Medien (${res.result.new} neu, ${res.result.removed} entfernt).`
   );
 }
 
@@ -314,7 +314,7 @@ $("btn-rescan").addEventListener("click", async () => {
     });
     renderStatus(res.status);
     showToast(
-      `Eingangsordner eingelesen: ${res.result.found} Bilder (${res.result.new} neu, ${res.result.removed} entfernt).`
+      `Eingangsordner eingelesen: ${res.result.found} Medien (${res.result.new} neu, ${res.result.removed} entfernt).`
     );
   } catch (err) {
     showToast(err.message, true);
@@ -331,7 +331,7 @@ $("btn-catalog-output").addEventListener("click", async () => {
 });
 
 $("btn-rescan-force").addEventListener("click", async () => {
-  if (!confirm("Input-Ordner neu einlesen und alle Bilder für eine vollständige Neuanalyse vormerken? Originale bleiben unberührt.")) {
+  if (!confirm("Input-Ordner neu einlesen und alle Medien für eine vollständige Neuanalyse vormerken? Originale bleiben unberührt.")) {
     return;
   }
   try {
@@ -341,7 +341,7 @@ $("btn-rescan-force").addEventListener("click", async () => {
     });
     renderStatus(res.status);
     showToast(
-      `${res.result.found} Bilder eingelesen (${res.result.reset} zur Neuanalyse markiert). Starte jetzt „Scan starten“.`
+      `${res.result.found} Medien eingelesen (${res.result.reset} zur Neuanalyse markiert). Starte jetzt „Scan starten“.`
     );
   } catch (err) {
     showToast(err.message, true);
@@ -350,7 +350,7 @@ $("btn-rescan-force").addEventListener("click", async () => {
 
 $("btn-pause").addEventListener("click", async () => {
   await api("/api/run/pause", { method: "POST" });
-  showToast("Scan wird nach dem aktuellen Bild pausiert.");
+  showToast("Scan wird nach dem aktuellen Medium pausiert.");
 });
 $("btn-resume").addEventListener("click", async () => {
   try {
@@ -359,7 +359,7 @@ $("btn-resume").addEventListener("click", async () => {
       showToast("Scan wird fortgesetzt.");
     } else {
       await api("/api/run/start", { method: "POST", body: JSON.stringify({ retry_errors: false }) });
-      showToast("Scan wird mit den ausstehenden Bildern fortgesetzt.");
+      showToast("Scan wird mit den ausstehenden Medien fortgesetzt.");
     }
   } catch (err) {
     showToast(err.message, true);
@@ -394,7 +394,7 @@ $("btn-retry-review").addEventListener("click", async () => {
 $("btn-retry-errors").addEventListener("click", async () => {
   try {
     await api("/api/run/start", { method: "POST", body: JSON.stringify({ retry_errors: true }) });
-    showToast("Fehlerhafte Bilder werden erneut geprüft.");
+    showToast("Fehlerhafte Medien werden erneut geprüft.");
   } catch (err) {
     showToast(err.message, true);
   }

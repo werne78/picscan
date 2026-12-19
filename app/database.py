@@ -221,13 +221,21 @@ class Database:
         now = _utc_now()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, sha256, status FROM images WHERE source_path = ?",
+                "SELECT id, sha256, status, target_path FROM images WHERE source_path = ? COLLATE NOCASE",
                 (data["source_path"],),
             ).fetchone()
             if row is not None:
-                # Wenn Datei unverändert und bereits verarbeitet, nicht zurücksetzen
-                if row["sha256"] == data.get("sha256", "") and row["status"] != "error":
+                stored_target = str(row["target_path"] or "").strip()
+                target_missing = bool(stored_target) and not Path(stored_target).is_file()
+                # Wenn Datei unverändert, bereits verarbeitet und Zielkopie (falls vorhanden) noch existiert:
+                # nicht zurücksetzen (schnelles Überspringen).
+                if (
+                    row["sha256"] == data.get("sha256", "")
+                    and row["status"] not in {"error", "pending"}
+                    and not target_missing
+                ):
                     return int(row["id"]), False
+                next_target_path = "" if target_missing else stored_target
                 conn.execute(
                     """
                     UPDATE images SET
@@ -235,6 +243,7 @@ class Database:
                         sha256 = ?, mtime_iso = ?, exif_date = ?, width = ?, height = ?,
                         camera_model = ?, has_gps = ?, gps_lat = ?, gps_lon = ?,
                         geo_city = ?, geo_country = ?, metadata_json = ?, thumbnail_name = ?,
+                        target_path = ?, tags_written = CASE WHEN ? = '' THEN 0 ELSE tags_written END,
                         status = 'pending', error_message = '', updated_at = ?
                     WHERE id = ?
                     """,
@@ -256,6 +265,8 @@ class Database:
                         data.get("geo_country", ""),
                         json.dumps(data.get("metadata", {}), ensure_ascii=False),
                         data.get("thumbnail_name", ""),
+                        next_target_path,
+                        next_target_path,
                         now,
                         row["id"],
                     ),
@@ -303,16 +314,21 @@ class Database:
         if not sha256:
             return None
         with self._connect() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT * FROM images
                 WHERE sha256 = ? AND id != ? AND status != 'duplicate'
                 ORDER BY id ASC
-                LIMIT 1
                 """,
                 (sha256, exclude_id),
-            ).fetchone()
-            return dict(row) if row else None
+            ).fetchall()
+            for r in rows:
+                tpath = str(r["target_path"] or "").strip()
+                if tpath and not Path(tpath).is_file():
+                    # Verwaiste Zielkopie (z. B. Zielordner geleert) blockiert keine neue Kopie
+                    continue
+                return dict(r)
+            return None
 
     def mark_duplicate(self, image_id: int, duplicate_of_id: int) -> None:
         with self._connect() as conn:

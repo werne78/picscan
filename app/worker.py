@@ -128,7 +128,7 @@ class ProcessingWorker:
         if self.is_running() and self.state not in {"paused", "idle"}:
             self._pause_event.clear()
             self.state = "paused"
-            self.phase_message = "Pausiert (aktuelles Bild wird ggf. noch abgeschlossen — Klick auf „Fortsetzen“ macht weiter)."
+            self.phase_message = "Pausiert (aktuelles Medium wird ggf. noch abgeschlossen — Klick auf „Fortsetzen“ macht weiter)."
             self._broadcast("status")
 
     def resume(self) -> None:
@@ -191,7 +191,7 @@ class ProcessingWorker:
                     return
 
                 self._scanned_count = idx
-                self.phase_message = f"Indiziere Bilder ({idx}/{len(files)}): {fpath.name}"
+                self.phase_message = f"Indiziere Medien ({idx}/{len(files)}): {fpath.name}"
                 try:
                     info = await asyncio.to_thread(scan_single_file, fpath, source_path)
                     img_id, _ = self.db.upsert_scanned_image(info)
@@ -399,7 +399,7 @@ class ProcessingWorker:
         self._started_at = time.monotonic()
         self._processed_this_run = 0
         self._total_this_run = len(items)
-        self.phase_message = f"Kopiere {len(items)} klassifizierte Bilder..."
+        self.phase_message = f"Kopiere {len(items)} Medien..."
         self._broadcast("status")
 
         for seq, rec in enumerate(items, start=1):
@@ -512,7 +512,7 @@ class ProcessingWorker:
         self._total_this_run = 0
         self._started_at = 0.0
         self.phase_message = (
-            f"Input-Verzeichnis eingelesen: {len(files)} Bilder "
+            f"Input-Verzeichnis eingelesen: {len(files)} Medien "
             f"({new_count} neu, {removed_count} entfernt"
             + (f", {reset_count} zur Neuanalyse markiert" if force_reanalyze else "")
             + ")."

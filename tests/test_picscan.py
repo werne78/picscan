@@ -447,6 +447,44 @@ class TestPicScan(unittest.TestCase):
         copied = copy_video_safely(wa_info, cfg, seq=1)
         self.assertEqual(copied.parent, (vid_out / "2019").resolve())
 
+    def test_missing_target_copy_resets_to_pending_on_rescan(self) -> None:
+        vid_path = self.src / "VID-20200610-WA0001.mp4"
+        vid_path.write_bytes(b"\x00\x00\x00\x18ftypmp42missingtargettest")
+
+        db = Database(self.tmp / "missing_target.db")
+        info_old = scan_single_file(vid_path, self.src)
+        info_old["exif_date"] = ""  # Simuliert alten Lauf ohne Video-Datum
+        vid_id, _ = db.upsert_scanned_image(info_old)
+
+        vid_out = self.tmp / "vid_out"
+        cfg = AppConfig(
+            source_dir=str(self.src),
+            target_dir=str(self.dst),
+            video_target_dir=str(vid_out),
+            video_folder_pattern="{year}",
+            video_filename_pattern="{date}_{orig}.{ext}",
+        )
+        old_copy = copy_video_safely(info_old, cfg, seq=1)
+        db.mark_copied(vid_id, str(old_copy), status="copied", tags_written=False)
+
+        # Solange die Zielkopie existiert, wird der Eintrag beim erneuten Scan übersprungen
+        info_fresh = scan_single_file(vid_path, self.src)
+        vid_id_again, _ = db.upsert_scanned_image(info_fresh)
+        self.assertEqual(vid_id_again, vid_id)
+        self.assertEqual(db.get_image(vid_id)["status"], "copied")
+
+        # Zielordner wird geleert -> beim erneuten Scan automatisch zurück auf pending + neues Datum
+        old_copy.unlink()
+        # Auch Duplikatprüfung darf verwaiste Kopie nicht als gültiges Duplikat werten
+        self.assertIsNone(db.find_duplicate_by_sha256(info_fresh["sha256"], exclude_id=99999))
+
+        vid_id_rescan, _ = db.upsert_scanned_image(info_fresh)
+        self.assertEqual(vid_id_rescan, vid_id)
+        rec = db.get_image(vid_id)
+        self.assertEqual(rec["status"], "pending")
+        self.assertEqual(rec["target_path"], "")
+        self.assertEqual(rec["exif_date"], "2020-06-10 12:00:00")
+
 
 if __name__ == "__main__":
     unittest.main()
