@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import struct
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PIL import Image
@@ -22,7 +24,7 @@ from app.copier import (
 )
 from app.database import Database
 from app.geocoder import reverse_geocode
-from app.metadata import _extract_gps_coords, extract_image_metadata
+from app.metadata import _extract_gps_coords, extract_image_metadata, extract_video_metadata
 from app.scanner import discover_image_files, scan_single_file
 from app.tagger import find_exiftool, write_metadata_to_copy
 
@@ -407,6 +409,43 @@ class TestPicScan(unittest.TestCase):
         id2_case, needs_ai_case, _ = db.upsert_output_catalog_image(info2_diff_case, inferred_category="wichtig")
         self.assertEqual(id2_case, id2)
         self.assertFalse(needs_ai_case)
+
+    def test_video_recording_date_from_mp4_header_and_filename(self) -> None:
+        # 1. Echtes binäres MP4 mit moov -> mvhd (2021-07-15) + udta (©xyz München GPS)
+        qt_ts = int(datetime(2021, 7, 15, 14, 30, 0, tzinfo=timezone.utc).timestamp()) + 2082844800
+        mvhd_payload = struct.pack(">BBHII", 0, 0, 0, qt_ts, qt_ts) + b"\x00" * 16
+        mvhd_atom = struct.pack(">I4s", 8 + len(mvhd_payload), b"mvhd") + mvhd_payload
+        xyz_payload = b"\xa9xyz\x00\x12\x15\xc7+48.1351+011.5820/"
+        udta_atom = struct.pack(">I4s", 8 + len(xyz_payload), b"udta") + xyz_payload
+        moov_atom = struct.pack(">I4s", 8 + len(mvhd_atom) + len(udta_atom), b"moov") + mvhd_atom + udta_atom
+        ftyp_atom = struct.pack(">I4s", 16, b"ftyp") + b"mp42\x00\x00\x00\x00"
+
+        mp4_path = self.src / "camera_clip.mp4"
+        mp4_path.write_bytes(ftyp_atom + moov_atom)
+
+        meta = extract_video_metadata(mp4_path)
+        self.assertTrue(meta["exif_date"].startswith("2021-07-15"))
+        self.assertEqual(meta["metadata"]["date_source"], "mp4-header")
+        self.assertTrue(meta["has_gps"])
+        self.assertEqual(meta["geo_country"], "Deutschland")
+
+        # 2. WhatsApp-Video ohne Container-Header -> Dateiname-Fallback (2019)
+        wa_path = self.src / "VID-20190822-WA0005.mp4"
+        wa_path.write_bytes(b"\x00\x00\x00\x18ftypmp42dummy")
+        wa_info = scan_single_file(wa_path, self.src)
+        self.assertEqual(wa_info["exif_date"], "2019-08-22 12:00:00")
+        self.assertEqual(wa_info["metadata"]["date_source"], "filename")
+
+        vid_out = self.tmp / "videos_sorted"
+        cfg = AppConfig(
+            source_dir=str(self.src),
+            target_dir=str(self.dst),
+            video_target_dir=str(vid_out),
+            video_folder_pattern="{year}",
+            video_filename_pattern="{date}_{orig}.{ext}",
+        )
+        copied = copy_video_safely(wa_info, cfg, seq=1)
+        self.assertEqual(copied.parent, (vid_out / "2019").resolve())
 
 
 if __name__ == "__main__":

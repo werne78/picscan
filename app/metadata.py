@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
-from datetime import datetime
+import struct
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -225,6 +228,289 @@ def extract_embedded_tags(file_path: Path) -> Dict[str, Any]:
         pass
 
     return {"keywords": keywords, "description": description}
+
+
+# QuickTime/MP4 Epoch (1904-01-01 -> 1970-01-01 = 2082844800 Sekunden)
+_QT_EPOCH_OFFSET = 2082844800
+
+# ISO-6709 GPS-String in QuickTime/MP4 (z. B. "+48.1351+011.5820+519.0/" oder "+48.1351-011.5820/")
+_ISO6709_RE = re.compile(r"([+-]\d{1,2}\.\d+)([+-]\d{1,3}\.\d+)")
+
+# Häufige Datums-Muster in Video-Dateinamen (Smartphone, Kamera, WhatsApp)
+_FILENAME_DATETIME_PATTERNS = [
+    re.compile(r"(?<!\d)(199\d|20[0-3]\d)[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]([01]\d|2[0-3])[-_.:]?([0-5]\d)[-_.:]?([0-5]\d)(?!\d)"),
+    re.compile(r"(?<!\d)(199\d|20[0-3]\d)[-_](0[1-9]|1[0-2])[-_](0[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?:^|[^0-9])(199\d|20[0-3]\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)"),
+]
+
+
+def _is_plausible_video_dt(dt: datetime) -> bool:
+    max_year = datetime.now().year + 1
+    return 1990 <= dt.year <= max_year
+
+
+def _parse_filename_date(file_name: str) -> str:
+    """Extrahiert ein plausibles Aufnahmedatum aus typischen Video-Dateinamen (z. B. VID_20210814_173210, VID-20210814-WA0001)."""
+    stem = Path(file_name).stem
+    for idx, rx in enumerate(_FILENAME_DATETIME_PATTERNS):
+        m = rx.search(stem)
+        if not m:
+            continue
+        try:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if idx == 0:
+                hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6))
+            else:
+                hh, mm, ss = 12, 0, 0
+            dt = datetime(y, mo, d, hh, mm, ss)
+            if _is_plausible_video_dt(dt):
+                return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return ""
+
+
+def _parse_mp4_moov_metadata(file_path: Path) -> Tuple[str, Optional[float], Optional[float]]:
+    """
+    Liest Aufnahmedatum (mvhd creation_time) und optional ISO-6709 GPS (©xyz)
+    direkt aus MP4/MOV/M4V/3GP-Container-Atomen — ohne Pixel-Dekodierung (< 1 ms).
+    """
+    rec_date = ""
+    gps_lat: Optional[float] = None
+    gps_lon: Optional[float] = None
+
+    try:
+        file_size = file_path.stat().st_size
+        with file_path.open("rb") as f:
+            pos = 0
+            moov_start = -1
+            moov_end = -1
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                size, atom_type = struct.unpack(">I4s", hdr)
+                hdr_len = 8
+                if size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = struct.unpack(">Q", ext)[0]
+                    hdr_len = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < hdr_len:
+                    break
+                if atom_type == b"moov":
+                    moov_start = pos + hdr_len
+                    moov_end = min(pos + size, file_size)
+                    break
+                pos += size
+
+            if moov_start < 0:
+                return "", None, None
+
+            # Innerhalb von moov nach mvhd (Datum) und udta/meta (GPS) suchen
+            sub_pos = moov_start
+            while sub_pos + 8 <= moov_end:
+                f.seek(sub_pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                size, atom_type = struct.unpack(">I4s", hdr)
+                hdr_len = 8
+                if size == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    size = struct.unpack(">Q", ext)[0]
+                    hdr_len = 16
+                elif size == 0:
+                    size = moov_end - sub_pos
+                if size < hdr_len:
+                    break
+
+                if atom_type == b"mvhd" and not rec_date:
+                    f.seek(sub_pos + hdr_len)
+                    mvhd_data = f.read(20)
+                    if len(mvhd_data) >= 8:
+                        version = mvhd_data[0]
+                        creation_raw = 0
+                        if version == 0 and len(mvhd_data) >= 8:
+                            creation_raw = struct.unpack(">I", mvhd_data[4:8])[0]
+                        elif version == 1 and len(mvhd_data) >= 12:
+                            creation_raw = struct.unpack(">Q", mvhd_data[4:12])[0]
+                        if creation_raw > _QT_EPOCH_OFFSET:
+                            unix_ts = creation_raw - _QT_EPOCH_OFFSET
+                            try:
+                                dt = datetime.fromtimestamp(unix_ts, tz=timezone.utc).astimezone().replace(tzinfo=None)
+                                if _is_plausible_video_dt(dt):
+                                    rec_date = dt.strftime("%Y-%m-%d %H:%M:%S")
+                            except Exception:
+                                pass
+                elif atom_type in (b"udta", b"meta") and gps_lat is None:
+                    # Kompakter Scan nach ISO-6709-GPS-String im udta/meta-Block (max. 256 KB)
+                    read_len = min(size - hdr_len, 262144)
+                    if read_len > 0:
+                        f.seek(sub_pos + hdr_len)
+                        blob = f.read(read_len)
+                        xyz_idx = blob.find(b"\xa9xyz")
+                        search_chunk = blob[xyz_idx : xyz_idx + 128] if xyz_idx >= 0 else blob
+                        text = search_chunk.decode("latin-1", errors="ignore")
+                        m = _ISO6709_RE.search(text)
+                        if m:
+                            try:
+                                la = round(float(m.group(1)), 6)
+                                lo = round(float(m.group(2)), 6)
+                                if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and not (la == 0.0 and lo == 0.0):
+                                    gps_lat, gps_lon = la, lo
+                            except ValueError:
+                                pass
+
+                sub_pos += size
+    except Exception:
+        pass
+
+    return rec_date, gps_lat, gps_lon
+
+
+def _parse_video_with_exiftool(file_path: Path) -> Tuple[str, Optional[float], Optional[float]]:
+    """Fallback über lokales ExifTool für andere Video-Container (.mkv, .avi, .mts, .wmv usw.)."""
+    try:
+        from app.tagger import find_exiftool
+
+        exe = find_exiftool()
+        if not exe:
+            return "", None, None
+        proc = subprocess.run(
+            [
+                str(exe),
+                "-j",
+                "-n",
+                "-s",
+                "-CreationDate",
+                "-DateTimeOriginal",
+                "-MediaCreateDate",
+                "-CreateDate",
+                "-GPSLatitude",
+                "-GPSLongitude",
+                str(file_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return "", None, None
+        arr = json.loads(proc.stdout)
+        if not isinstance(arr, list) or not arr:
+            return "", None, None
+        meta = arr[0]
+
+        rec_date = ""
+        for key in ("CreationDate", "DateTimeOriginal", "MediaCreateDate", "CreateDate"):
+            parsed = _parse_exif_datetime(meta.get(key))
+            if parsed:
+                try:
+                    dt = datetime.strptime(parsed, "%Y-%m-%d %H:%M:%S")
+                    if _is_plausible_video_dt(dt):
+                        rec_date = parsed
+                        break
+                except ValueError:
+                    pass
+
+        gps_lat: Optional[float] = None
+        gps_lon: Optional[float] = None
+        lat_raw = meta.get("GPSLatitude")
+        lon_raw = meta.get("GPSLongitude")
+        if lat_raw is not None and lon_raw is not None:
+            try:
+                la = round(float(lat_raw), 6)
+                lo = round(float(lon_raw), 6)
+                if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and not (la == 0.0 and lo == 0.0):
+                    gps_lat, gps_lon = la, lo
+            except (TypeError, ValueError):
+                pass
+        return rec_date, gps_lat, gps_lon
+    except Exception:
+        return "", None, None
+
+
+def extract_video_metadata(file_path: Path) -> Dict[str, Any]:
+    """
+    Ermittelt das echte Aufnahmedatum (und optional GPS) einer Videodatei in 3 Stufen:
+    1. Container-Metadaten (MP4/MOV mvhd-Atom direkt in Python, sonst ExifTool-Fallback)
+    2. Datum aus dem Dateinamen (z. B. VID_20210814_173210, VID-20210814-WA0001)
+    3. Dateisystem-Zeitstempel (mtime) als letzter Fallback
+    """
+    stat = file_path.stat()
+    mtime_iso = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+
+    rec_date = ""
+    gps_lat: Optional[float] = None
+    gps_lon: Optional[float] = None
+    date_source = "mtime"
+
+    ext = file_path.suffix.lower()
+    if ext in {".mp4", ".mov", ".m4v", ".3gp"}:
+        rec_date, gps_lat, gps_lon = _parse_mp4_moov_metadata(file_path)
+        if rec_date:
+            date_source = "mp4-header"
+
+    if not rec_date:
+        et_date, et_lat, et_lon = _parse_video_with_exiftool(file_path)
+        if et_date:
+            rec_date = et_date
+            date_source = "exiftool"
+        if gps_lat is None and et_lat is not None and et_lon is not None:
+            gps_lat, gps_lon = et_lat, et_lon
+
+    if not rec_date:
+        fn_date = _parse_filename_date(file_path.name)
+        if fn_date:
+            rec_date = fn_date
+            date_source = "filename"
+
+    has_gps = gps_lat is not None and gps_lon is not None
+    geo_city = ""
+    geo_country = ""
+    if has_gps:
+        geo = reverse_geocode(gps_lat, gps_lon)
+        geo_city = geo.get("city", "")
+        geo_country = geo.get("country", "")
+
+    signals = ["Videodatei"]
+    if rec_date:
+        signals.append(f"Video-Aufnahmedatum ({date_source}): {rec_date}")
+    if has_gps:
+        loc_text = ", ".join(p for p in (geo_city, geo_country) if p)
+        signals.append(f"GPS-Standort: {loc_text}" if loc_text else "GPS-Standortdaten vorhanden")
+
+    return {
+        "file_size": stat.st_size,
+        "mtime_iso": mtime_iso,
+        "exif_date": rec_date,
+        "width": 0,
+        "height": 0,
+        "camera_model": "",
+        "has_gps": has_gps,
+        "gps_lat": gps_lat,
+        "gps_lon": gps_lon,
+        "geo_city": geo_city,
+        "geo_country": geo_country,
+        "metadata": {
+            "media_type": "video",
+            "format": file_path.suffix.lstrip(".").upper(),
+            "date_source": date_source,
+            "signals": signals,
+            "is_obvious_screenshot": False,
+            "summary": f"Video: {file_path.name}",
+        },
+    }
 
 
 def extract_image_metadata(file_path: Path, rel_path: str = "") -> Dict[str, Any]:

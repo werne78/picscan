@@ -15,7 +15,7 @@ from app.config import (
     THUMBNAILS_DIR,
     ensure_data_dirs,
 )
-from app.metadata import extract_image_metadata
+from app.metadata import extract_image_metadata, extract_video_metadata
 
 THUMBNAIL_MAX_SIZE = (360, 360)
 
@@ -126,8 +126,7 @@ def scan_single_file(file_path: Path, source_root: Path) -> Dict:
     sha256 = compute_sha256(resolved)
 
     if is_video_file(resolved):
-        stat = resolved.stat()
-        mtime_iso = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        video_meta = extract_video_metadata(resolved)
         return {
             "source_path": str(resolved),
             "rel_path": rel_path,
@@ -135,24 +134,7 @@ def scan_single_file(file_path: Path, source_root: Path) -> Dict:
             "file_ext": resolved.suffix.lstrip(".").lower(),
             "sha256": sha256,
             "thumbnail_name": "",
-            "file_size": stat.st_size,
-            "mtime_iso": mtime_iso,
-            "exif_date": "",
-            "width": 0,
-            "height": 0,
-            "camera_model": "",
-            "has_gps": False,
-            "gps_lat": None,
-            "gps_lon": None,
-            "geo_city": "",
-            "geo_country": "",
-            "metadata": {
-                "media_type": "video",
-                "format": resolved.suffix.lstrip(".").upper(),
-                "signals": ["Videodatei"],
-                "is_obvious_screenshot": False,
-                "summary": f"Video: {resolved.name}",
-            },
+            **video_meta,
         }
 
     meta_info = extract_image_metadata(resolved, rel_path=rel_path)
