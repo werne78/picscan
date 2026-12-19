@@ -20,6 +20,7 @@ from app.database import Database
 from app.metadata import extract_embedded_tags, extract_gps_only
 from app.scanner import discover_image_files, is_video_file, scan_single_file
 from app.tagger import write_metadata_to_copy
+from app.text_cleanup import repair_keywords, repair_text
 
 
 class ProcessingWorker:
@@ -585,6 +586,7 @@ class ProcessingWorker:
             geo_updated_count = 0
             already_done_count = 0
             imported_xmp_count = 0
+            repaired_tags_count = 0
             pending_ids: List[int] = []
             for idx, fpath in enumerate(files, start=1):
                 if not await self._wait_if_paused():
@@ -618,6 +620,38 @@ class ProcessingWorker:
                                     geo_country=geo.get("geo_country", ""),
                                 )
                                 geo_updated_count += 1
+
+                        # Automatische Sonderzeichen-/Umlaut-Bereinigung (DB + FTS5 + optional Bildkopie)
+                        try:
+                            raw_kws = json.loads(existing.get("ai_keywords") or "[]")
+                            orig_kws = [str(k) for k in raw_kws] if isinstance(raw_kws, list) else []
+                        except Exception:
+                            orig_kws = []
+                        orig_desc = str(existing.get("ai_description") or "")
+                        fixed_kws = repair_keywords(orig_kws)
+                        fixed_desc = repair_text(orig_desc)
+                        if fixed_kws != orig_kws or fixed_desc != orig_desc:
+                            tags_written_opt: Optional[bool] = None
+                            if cfg.embed_metadata_in_copies:
+                                tags_ok, _ = await asyncio.to_thread(
+                                    write_metadata_to_copy,
+                                    target_path=resolved,
+                                    source_path=Path(existing.get("source_path") or str(resolved)),
+                                    target_root=target_root,
+                                    keywords=fixed_kws,
+                                    description=fixed_desc,
+                                    allow_target_in_place=True,
+                                    source_root=source_root,
+                                )
+                                if tags_ok:
+                                    tags_written_opt = True
+                            self.db.update_tags(
+                                int(existing["id"]),
+                                keywords=fixed_kws,
+                                description=fixed_desc,
+                                tags_written=tags_written_opt,
+                            )
+                            repaired_tags_count += 1
                     else:
                         info = await asyncio.to_thread(scan_single_file, fpath, target_root)
                         inferred_cat = self._infer_category_from_output_path(info["rel_path"], cfg)
@@ -826,6 +860,8 @@ class ProcessingWorker:
             ]
             if imported_xmp_count > 0:
                 summary_parts.insert(1, f"{imported_xmp_count} aus XMP-Tags übernommen")
+            if repaired_tags_count > 0:
+                summary_parts.insert(1, f"{repaired_tags_count} Sonderzeichen bereinigt")
             if videos_indexed > 0:
                 summary_parts.append(f"{videos_indexed} Videos indiziert")
             self.phase_message = f"Zielordner aktualisiert ({', '.join(summary_parts)})."

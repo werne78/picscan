@@ -499,7 +499,8 @@ class Database:
         with self._connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
+                SELECT id, ai_keywords, ai_description, ai_model, final_category, status,
+                       gps_lat, target_path, source_path
                 FROM images
                 WHERE target_path = ? COLLATE NOCASE OR source_path = ? COLLATE NOCASE
                 {eval_order}
@@ -510,7 +511,8 @@ class Database:
             if row is None and rel_norm:
                 row = conn.execute(
                     f"""
-                    SELECT id, ai_keywords, ai_model, final_category, status, gps_lat, target_path
+                    SELECT id, ai_keywords, ai_description, ai_model, final_category, status,
+                           gps_lat, target_path, source_path
                     FROM images
                     WHERE target_path LIKE ? COLLATE NOCASE AND status != 'duplicate'
                     {eval_order}

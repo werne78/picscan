@@ -27,6 +27,7 @@ from app.geocoder import reverse_geocode
 from app.metadata import _extract_gps_coords, extract_image_metadata, extract_video_metadata
 from app.scanner import discover_image_files, scan_single_file
 from app.tagger import find_exiftool, write_metadata_to_copy
+from app.text_cleanup import repair_keywords, repair_text
 
 
 def _create_test_image(path: Path, size=(800, 600), color=(120, 180, 220), fmt="JPEG") -> None:
@@ -484,6 +485,25 @@ class TestPicScan(unittest.TestCase):
         self.assertEqual(rec["status"], "pending")
         self.assertEqual(rec["target_path"], "")
         self.assertEqual(rec["exif_date"], "2020-06-10 12:00:00")
+
+    def test_text_cleanup_repairs_mojibake_and_umlauts(self) -> None:
+        # 1. Doppelt kodiertes UTF-8 (Mojibake)
+        self.assertEqual(repair_text("LÃ¤cheln"), "Lächeln")
+        self.assertEqual(repair_text("FrÃ¼hstÃ¼ck in MÃ¼nchen & Ã–sterreich"), "Frühstück in München & Österreich")
+        # 2. ExifTool-Ersatzzeichen (\ufffd / ?)
+        self.assertEqual(repair_text("L\ufffdcheln"), "Lächeln")
+        self.assertEqual(repair_text("Fr\ufffdhst\ufffdck"), "Frühstück")
+        self.assertEqual(repair_text("Spa\ufffd"), "Spaß")
+        # 3. Weggefallene Umlaute bei eindeutigen Wörtern
+        self.assertEqual(repair_text("Lcheln"), "Lächeln")
+        self.assertEqual(repair_text("Gebude in Mnchen"), "Gebäude in München")
+        # 4. Normale und mehrdeutige Wörter bleiben unberührt
+        self.assertEqual(repair_text("Familie am Strand im Spa"), "Familie am Strand im Spa")
+        # 5. Keyword-Liste wird dedupliziert und bereinigt
+        self.assertEqual(
+            repair_keywords(["LÃ¤cheln", "L\ufffdcheln", "Urlaub", "Frhstck"]),
+            ["Lächeln", "Urlaub", "Frühstück"],
+        )
 
 
 if __name__ == "__main__":

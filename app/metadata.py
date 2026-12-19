@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import struct
@@ -13,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import ExifTags, Image, ImageOps
 
 from app.geocoder import reverse_geocode
+from app.text_cleanup import repair_keywords, repair_text
 
 try:
     import pillow_heif
@@ -207,7 +209,7 @@ def extract_embedded_tags(file_path: Path) -> Dict[str, Any]:
             # 2. XMP-Packet (dc:subject & dc:description)
             xmp_raw = img.info.get("xmp")
             if isinstance(xmp_raw, (bytes, bytearray)):
-                xmp_text = xmp_raw.decode("utf-8", errors="ignore")
+                xmp_text = xmp_raw.decode("utf-8", errors="replace")
             elif isinstance(xmp_raw, str):
                 xmp_text = xmp_raw
             else:
@@ -217,17 +219,17 @@ def extract_embedded_tags(file_path: Path) -> Dict[str, Any]:
                 subj_m = re.search(r"<dc:subject\b[^>]*>(.*?)</dc:subject>", xmp_text, re.DOTALL | re.IGNORECASE)
                 if subj_m:
                     for li in re.findall(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", subj_m.group(1), re.DOTALL | re.IGNORECASE):
-                        _add_kw(re.sub(r"<[^>]+>", "", li))
+                        _add_kw(html.unescape(re.sub(r"<[^>]+>", "", li)))
                 if not description:
                     desc_m = re.search(r"<dc:description\b[^>]*>(.*?)</dc:description>", xmp_text, re.DOTALL | re.IGNORECASE)
                     if desc_m:
                         li_m = re.search(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", desc_m.group(1), re.DOTALL | re.IGNORECASE)
                         if li_m:
-                            description = re.sub(r"<[^>]+>", "", li_m.group(1)).strip()
+                            description = html.unescape(re.sub(r"<[^>]+>", "", li_m.group(1))).strip()
     except Exception:
         pass
 
-    return {"keywords": keywords, "description": description}
+    return {"keywords": repair_keywords(keywords), "description": repair_text(description)}
 
 
 # QuickTime/MP4 Epoch (1904-01-01 -> 1970-01-01 = 2082844800 Sekunden)
