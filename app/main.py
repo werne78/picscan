@@ -311,6 +311,7 @@ async def reset_database() -> Dict[str, Any]:
     if worker.is_running():
         raise HTTPException(status_code=400, detail="Bitte zuerst den laufenden Vorgang abbrechen.")
     db.clear_all()
+    worker.invalidate_source_index()
     return {"cleared": True, "status": worker.get_status_snapshot()}
 
 

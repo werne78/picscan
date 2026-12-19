@@ -41,8 +41,12 @@ class ProcessingWorker:
         self._total_this_run: int = 0
         self._discovered_total: int = 0
         self._scanned_count: int = 0
+        self._last_indexed_source_dir: str = ""
 
         self._subscribers: Set[asyncio.Queue[str]] = set()
+
+    def invalidate_source_index(self) -> None:
+        self._last_indexed_source_dir = ""
 
     def subscribe(self) -> asyncio.Queue[str]:
         q: asyncio.Queue[str] = asyncio.Queue(maxsize=100)
@@ -166,49 +170,56 @@ class ProcessingWorker:
                     )
                 active_model = models[0]["id"]
 
-            # 2. Rekursiver Read-Only-Scan
-            self.state = "scanning"
-            self.phase_message = "Durchsuche Quellordner und Unterordner..."
-            self._broadcast("status")
-
+            # 2. Rekursiver Read-Only-Scan (überspringen, wenn Ordner bereits eingelesen wurde oder offene Medien vorliegen)
             source_path = Path(cfg.source_dir)
-            target_path = Path(cfg.target_dir) if cfg.target_dir.strip() else None
-            video_target_path = Path(cfg.video_target_dir) if cfg.video_target_dir.strip() else None
-            files = await asyncio.to_thread(
-                discover_image_files,
-                source_path,
-                target_path,
-                include_videos=cfg.include_videos,
-                video_target_dir=video_target_path,
-            )
-            self._discovered_total = len(files)
-            self._broadcast("status")
+            source_key = str(source_path.resolve()).lower()
+            pending_existing = self.db.get_pending_images()
+            skip_scan = (self._last_indexed_source_dir == source_key) or len(pending_existing) > 0
 
-            for idx, fpath in enumerate(files, start=1):
-                if not await self._wait_if_paused():
-                    self.state = "cancelled"
-                    self.phase_message = "Vom Benutzer abgebrochen."
-                    self._broadcast("status")
-                    return
+            if not skip_scan:
+                self.state = "scanning"
+                self.phase_message = "Durchsuche Quellordner und Unterordner..."
+                self._broadcast("status")
 
-                self._scanned_count = idx
-                self.phase_message = f"Indiziere Medien ({idx}/{len(files)}): {fpath.name}"
-                try:
-                    info = await asyncio.to_thread(scan_single_file, fpath, source_path)
-                    img_id, _ = self.db.upsert_scanned_image(info)
-                    if cfg.skip_duplicates:
-                        dup = self.db.find_duplicate_by_sha256(info["sha256"], exclude_id=img_id)
-                        if dup is not None:
-                            self.db.mark_duplicate(img_id, int(dup["id"]))
-                except Exception as exc:
-                    # Ein einzelnes defektes Bild bricht nicht den ganzen Scan ab
-                    self.last_error = f"Fehler beim Lesen von {fpath.name}: {exc}"
+                target_path = Path(cfg.target_dir) if cfg.target_dir.strip() else None
+                video_target_path = Path(cfg.video_target_dir) if cfg.video_target_dir.strip() else None
+                files = await asyncio.to_thread(
+                    discover_image_files,
+                    source_path,
+                    target_path,
+                    include_videos=cfg.include_videos,
+                    video_target_dir=video_target_path,
+                )
+                self._discovered_total = len(files)
+                self._broadcast("status")
 
-                if idx % 5 == 0 or idx == len(files):
-                    self._broadcast("status")
+                for idx, fpath in enumerate(files, start=1):
+                    if not await self._wait_if_paused():
+                        self.state = "cancelled"
+                        self.phase_message = "Vom Benutzer abgebrochen."
+                        self._broadcast("status")
+                        return
+
+                    self._scanned_count = idx
+                    self.phase_message = f"Indiziere Medien ({idx}/{len(files)}): {fpath.name}"
+                    try:
+                        info = await asyncio.to_thread(scan_single_file, fpath, source_path)
+                        img_id, _ = self.db.upsert_scanned_image(info)
+                        if cfg.skip_duplicates:
+                            dup = self.db.find_duplicate_by_sha256(info["sha256"], exclude_id=img_id)
+                            if dup is not None:
+                                self.db.mark_duplicate(img_id, int(dup["id"]))
+                    except Exception as exc:
+                        # Ein einzelnes defektes Bild bricht nicht den ganzen Scan ab
+                        self.last_error = f"Fehler beim Lesen von {fpath.name}: {exc}"
+
+                    if idx % 5 == 0 or idx == len(files):
+                        self._broadcast("status")
+
+                self._last_indexed_source_dir = source_key
 
             # 3. KI-Analyse aller ausstehenden Bilder
-            pending = self.db.get_pending_images()
+            pending = pending_existing if skip_scan else self.db.get_pending_images()
             self._total_this_run = len(pending)
             self._started_at = time.monotonic()
             self.state = "analyzing"
@@ -509,6 +520,7 @@ class ProcessingWorker:
         reset_count = self.db.reset_all_to_pending(only_source_paths=valid_paths) if force_reanalyze else 0
 
         self.state = "idle"
+        self._last_indexed_source_dir = str(source_path.resolve()).lower()
         self._processed_this_run = 0
         self._total_this_run = 0
         self._started_at = 0.0
