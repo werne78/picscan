@@ -13,7 +13,9 @@ from pydantic import BaseModel, Field, field_validator
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
 DATA_DIR: Path = BASE_DIR / "data"
 THUMBNAILS_DIR: Path = DATA_DIR / "thumbnails"
+FACE_CROPS_DIR: Path = DATA_DIR / "face_crops"
 MAPS_DIR: Path = DATA_DIR / "maps"
+FACE_MODELS_DIR: Path = BASE_DIR / "models" / "faces"
 CONFIG_FILE: Path = DATA_DIR / "config.json"
 DB_FILE: Path = DATA_DIR / "picscan.db"
 STATIC_DIR: Path = BASE_DIR / "static"
@@ -90,6 +92,14 @@ class AppConfig(BaseModel):
     include_category_as_keyword: bool = True
     include_videos: bool = True
 
+    # Lokale Gesichtserkennung (separater Lauf im Tab „Personensuche“, rein in picscan.db)
+    face_use_gpu: bool = True
+    face_min_cluster_size: int = Field(default=8, ge=2, le=100)
+    face_match_threshold: float = Field(default=0.58, ge=0.35, le=0.85)
+    face_suggest_threshold: float = Field(default=0.45, ge=0.25, le=0.75)
+    face_min_size_px: int = Field(default=48, ge=24, le=200)
+    face_det_threshold: float = Field(default=0.65, ge=0.35, le=0.95)
+
     # Editierbare Kategorie-Beispiele für den Prompt (Ausschlussprinzip: Standard = Wichtig)
     important_examples: str = (
         "Alles, was nicht eindeutig zu „Unwichtig“ gehört — z. B. Personen, Familie, Freunde, "
@@ -132,6 +142,7 @@ class AppConfig(BaseModel):
 def ensure_data_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
+    FACE_CROPS_DIR.mkdir(parents=True, exist_ok=True)
     MAPS_DIR.mkdir(parents=True, exist_ok=True)
 
 

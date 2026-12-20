@@ -3,6 +3,7 @@ dist/
 runtime/
 static/vendor/
 app/geo_data/
+models/
 
 # Local user data (DB, config, thumbnails)
 data/

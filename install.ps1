@@ -175,9 +175,37 @@ try {
         } catch {}
     }
 
+    # 7. Lokale Gesichts-Modelle (InsightFace buffalo_l: SCRFD-10G + ArcFace R50) laden
+    # Hinweis: Die ONNX-Gewichte werden nicht im Git-Repo gespeichert, sondern lokal geladen (privat/nicht-kommerziell frei).
+    Write-Host "[8/8] Lade lokale Gesichts-Modelle (InsightFace buffalo_l: det_10g.onnx & w600k_r50.onnx)..." -ForegroundColor Yellow
+    $FaceModelsDir = Join-Path $TargetDir "models\faces"
+    New-Item -ItemType Directory -Force -Path $FaceModelsDir | Out-Null
+    $DetTarget = Join-Path $FaceModelsDir "det_10g.onnx"
+    $RecTarget = Join-Path $FaceModelsDir "w600k_r50.onnx"
+    if (-not ((Test-Path $DetTarget) -and (Test-Path $RecTarget))) {
+        $BuffaloZip = Join-Path $TempDir "buffalo_l.zip"
+        $BuffaloExtract = Join-Path $TempDir "buffalo_l_extracted"
+        $BuffaloUrl = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+        try {
+            curl.exe -fsSL -o $BuffaloZip $BuffaloUrl
+            if (($LASTEXITCODE -eq 0) -and (Test-Path $BuffaloZip) -and ((Get-Item $BuffaloZip).Length -gt 50000000)) {
+                Expand-Archive -Path $BuffaloZip -DestinationPath $BuffaloExtract -Force
+                $DetFound = Get-ChildItem -Path $BuffaloExtract -Recurse -Filter "det_10g.onnx" | Select-Object -First 1
+                $RecFound = Get-ChildItem -Path $BuffaloExtract -Recurse -Filter "w600k_r50.onnx" | Select-Object -First 1
+                if ($null -ne $DetFound) { Copy-Item -Path $DetFound.FullName -Destination $DetTarget -Force }
+                if ($null -ne $RecFound) { Copy-Item -Path $RecFound.FullName -Destination $RecTarget -Force }
+            } else {
+                Write-Warning "Gesichts-Modelle (buffalo_l) konnten nicht geladen werden (Personensuche optional nachrüstbar)."
+            }
+        } catch {
+            Write-Warning "Gesichts-Modelle (buffalo_l) konnten nicht geladen werden: $_"
+        }
+    }
+
     # Lokales data-Verzeichnis vorbereiten
     New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "data\thumbnails") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "data\maps") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "data\face_crops") | Out-Null
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green

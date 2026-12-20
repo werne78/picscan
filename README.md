@@ -12,6 +12,12 @@
 - **Ausschlussprinzip + Metadaten-Heuristik**: Sortiert gezielt funktionale/temporäre Bilder (Typenschilder, Rezepte, Schäden/Baufortschritt, Zählerstände, Screenshots, Schilder/Karten, WLAN-Passwörter, Memes) als *Unwichtig* aus; alles Übrige gilt als *Wichtig*.
 - **XMP / IPTC / Windows-Tagging + SQLite FTS5 Suche**: Bettet 5–10 KI-Schlagworte und Bildbeschreibungen direkt in die Bildkopien ein (sofort durchsuchbar im Windows Explorer via `markierungen:...`, in digiKam/Immich und im PicScan-Tab **„Suche“**).
 - **Pausieren / Fortsetzen & Nachträgliches Katalogisieren**: Große Archive jederzeit pausierbar; Bilder im Output-Ordner lassen sich auch nachträglich per KI verschlagworten und in den Suchindex aufnehmen.
+- **Offline-Kartensuche & Reverse Geocoding**: Lokale GPS-Zuordnung (GeoNames) und 100 % offline nutzbare Weltkarte (Natural Earth GeoJSON + optionales lokales OSM-PMTiles-Upgrade).
+- **Lokale Personensuche & Gesichtszuordnung**: Separater Scan im Tab **„Personensuche“** (nur auf *Wichtig*-Bildern, rein lokal über `onnxruntime-directml` GPU/CPU, strikt in `data/picscan.db`) mit Altersstufen-Sets (*Baby, Kleinkind, Kind, Teenager, Erwachsener*), Cluster-Assistent und Häufigkeitsfilter für wiederkehrende Hauptpersonen.
+
+## Hinweis zu den Gesichts-Modellen (`buffalo_l`)
+
+Die ONNX-Gewichte (`det_10g.onnx` und `w600k_r50.onnx` aus InsightFace `buffalo_l`) sind **nicht** Bestandteil dieses GitHub-Repositories, sondern werden erst lokal beim Ausführen von `install.ps1` heruntergeladen. Der PicScan-Quellcode selbst steht unter der MIT-Lizenz; die vortrainierten InsightFace-Gewichte unterliegen den InsightFace-Nutzungsbedingungen (frei für private/nicht-kommerzielle Zwecke).
 
 ## Installation (erstellt portable Version)
 
