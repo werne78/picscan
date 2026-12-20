@@ -129,7 +129,63 @@ class Database:
                 conn.execute("ALTER TABLE images ADD COLUMN geo_city TEXT NOT NULL DEFAULT ''")
             if "geo_country" not in existing_cols:
                 conn.execute("ALTER TABLE images ADD COLUMN geo_country TEXT NOT NULL DEFAULT ''")
+            if "faces_scanned" not in existing_cols:
+                conn.execute("ALTER TABLE images ADD COLUMN faces_scanned INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_images_gps ON images(has_gps, gps_lat, gps_lon)")
+
+            # Gesichts- & Personenerkennung (strikt getrennt von KI-Schlagworten & GPS, rein in picscan.db)
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS persons (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    ignored INTEGER NOT NULL DEFAULT 0,
+                    cover_face_id INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS person_age_sets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id INTEGER NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+                    age_group TEXT NOT NULL DEFAULT 'allgemein',
+                    label TEXT NOT NULL DEFAULT '',
+                    year_from INTEGER,
+                    year_to INTEGER,
+                    centroid_blob BLOB,
+                    sample_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS faces (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+                    bbox_x REAL NOT NULL DEFAULT 0.0,
+                    bbox_y REAL NOT NULL DEFAULT 0.0,
+                    bbox_w REAL NOT NULL DEFAULT 0.0,
+                    bbox_h REAL NOT NULL DEFAULT 0.0,
+                    det_score REAL NOT NULL DEFAULT 0.0,
+                    blur_score REAL NOT NULL DEFAULT 0.0,
+                    embedding_blob BLOB NOT NULL,
+                    crop_name TEXT NOT NULL DEFAULT '',
+                    person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
+                    age_set_id INTEGER REFERENCES person_age_sets(id) ON DELETE SET NULL,
+                    match_confidence REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL DEFAULT 'unassigned',
+                    cluster_id INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_faces_image ON faces(image_id);
+                CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
+                CREATE INDEX IF NOT EXISTS idx_faces_status ON faces(status);
+                CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
+                CREATE INDEX IF NOT EXISTS idx_faces_person_status_image ON faces(person_id, status, image_id);
+                CREATE INDEX IF NOT EXISTS idx_age_sets_person ON person_age_sets(person_id);
+                """
+            )
 
             # FTS-Index initial befüllen, falls Bilder existieren aber FTS leer ist
             img_count = int(conn.execute("SELECT COUNT(*) FROM images").fetchone()[0])
@@ -874,6 +930,9 @@ class Database:
 
     def clear_all(self) -> None:
         with self._connect() as conn:
+            conn.execute("DELETE FROM faces")
+            conn.execute("DELETE FROM person_age_sets")
+            conn.execute("DELETE FROM persons")
             conn.execute("DELETE FROM images")
             conn.execute("DELETE FROM images_fts")
 
@@ -1101,3 +1160,726 @@ class Database:
                 for k, v in sorted(year_counts.items(), key=lambda x: x[0], reverse=True)
             ],
         }
+
+    # --- Gesichts- & Personenerkennung (strikt getrennt von Schlagworten & GPS) ---
+
+    def get_images_for_face_scan(
+        self,
+        *,
+        category_filter: str = "wichtig",
+        rescan_all: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Liefert archivierte Bilder für den separaten Gesichter-Scan (Standard: nur 'wichtig')."""
+        clauses = [
+            "target_path != ''",
+            "status != 'duplicate'",
+            "final_category != 'video'",
+        ]
+        params: List[Any] = []
+        if category_filter == "wichtig":
+            clauses.append("final_category = 'wichtig'")
+        elif category_filter == "not_unwichtig":
+            clauses.append("final_category != 'unwichtig'")
+        if not rescan_all:
+            clauses.append("faces_scanned = 0")
+
+        where_sql = " AND ".join(clauses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, file_name, rel_path, target_path, source_path, exif_date, mtime_iso
+                FROM images
+                WHERE {where_sql}
+                ORDER BY id ASC
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def replace_faces_for_image(self, image_id: int, faces: List[Dict[str, Any]]) -> List[int]:
+        """Speichert erkannte Gesichter eines Bildes und markiert das Bild als faces_scanned = 1."""
+        now = _utc_now()
+        inserted_ids: List[int] = []
+        with self._connect() as conn:
+            conn.execute("DELETE FROM faces WHERE image_id = ?", (image_id,))
+            for f in faces:
+                cur = conn.execute(
+                    """
+                    INSERT INTO faces (
+                        image_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                        det_score, blur_score, embedding_blob, crop_name,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unassigned', ?, ?)
+                    """,
+                    (
+                        image_id,
+                        float(f.get("bbox_x", 0.0)),
+                        float(f.get("bbox_y", 0.0)),
+                        float(f.get("bbox_w", 0.0)),
+                        float(f.get("bbox_h", 0.0)),
+                        float(f.get("det_score", 0.0)),
+                        float(f.get("blur_score", 0.0)),
+                        f["embedding_blob"],
+                        str(f.get("crop_name") or ""),
+                        now,
+                        now,
+                    ),
+                )
+                inserted_ids.append(int(cur.lastrowid))
+            conn.execute(
+                "UPDATE images SET faces_scanned = 1, updated_at = ? WHERE id = ?",
+                (now, image_id),
+            )
+        return inserted_ids
+
+    def reset_face_scan_flags(self) -> None:
+        """Setzt nur die Gesichtserkennungsdaten zurück (Bilder, Schlagworte & GPS bleiben unberührt)."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM faces")
+            conn.execute("DELETE FROM person_age_sets")
+            conn.execute("DELETE FROM persons")
+            conn.execute("UPDATE images SET faces_scanned = 0")
+
+    def get_face_stats(self, min_cluster_size: int = 8) -> Dict[str, int]:
+        with self._connect() as conn:
+            img_row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN target_path != '' AND status != 'duplicate' AND final_category = 'wichtig' THEN 1 ELSE 0 END) AS total_wichtig,
+                    SUM(CASE WHEN target_path != '' AND status != 'duplicate' AND final_category = 'wichtig' AND faces_scanned = 1 THEN 1 ELSE 0 END) AS scanned_wichtig,
+                    SUM(CASE WHEN target_path != '' AND status != 'duplicate' AND final_category = 'wichtig' AND faces_scanned = 0 THEN 1 ELSE 0 END) AS unscanned_wichtig
+                FROM images
+                """
+            ).fetchone()
+            face_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_faces,
+                    SUM(CASE WHEN status IN ('confirmed', 'auto') THEN 1 ELSE 0 END) AS assigned_faces,
+                    SUM(CASE WHEN status = 'suggested' THEN 1 ELSE 0 END) AS suggested_faces,
+                    SUM(CASE WHEN status = 'unassigned' THEN 1 ELSE 0 END) AS unassigned_faces,
+                    SUM(CASE WHEN status = 'ignored' THEN 1 ELSE 0 END) AS ignored_faces
+                FROM faces
+                """
+            ).fetchone()
+            persons_count = int(
+                conn.execute("SELECT COUNT(*) FROM persons WHERE ignored = 0").fetchone()[0]
+            )
+            cluster_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM (
+                        SELECT cluster_id
+                        FROM faces
+                        WHERE status = 'unassigned' AND cluster_id IS NOT NULL
+                        GROUP BY cluster_id
+                        HAVING COUNT(*) >= ?
+                    )
+                    """,
+                    (min_cluster_size,),
+                ).fetchone()[0]
+            )
+            return {
+                "total_wichtig": int(img_row["total_wichtig"] or 0),
+                "scanned_wichtig": int(img_row["scanned_wichtig"] or 0),
+                "unscanned_wichtig": int(img_row["unscanned_wichtig"] or 0),
+                "total_faces": int(face_row["total_faces"] or 0),
+                "assigned_faces": int(face_row["assigned_faces"] or 0),
+                "suggested_faces": int(face_row["suggested_faces"] or 0),
+                "unassigned_faces": int(face_row["unassigned_faces"] or 0),
+                "ignored_faces": int(face_row["ignored_faces"] or 0),
+                "persons_count": persons_count,
+                "cluster_count": cluster_count,
+            }
+
+    def create_person(self, name: str) -> Dict[str, Any]:
+        clean = name.strip()
+        if not clean:
+            raise ValueError("Bitte einen Personennamen angeben.")
+        now = _utc_now()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM persons WHERE name = ? COLLATE NOCASE LIMIT 1",
+                (clean,),
+            ).fetchone()
+            if existing is not None:
+                if existing["ignored"]:
+                    conn.execute(
+                        "UPDATE persons SET ignored = 0, updated_at = ? WHERE id = ?",
+                        (now, existing["id"]),
+                    )
+                    row = conn.execute("SELECT * FROM persons WHERE id = ?", (existing["id"],)).fetchone()
+                    return dict(row)
+                return dict(existing)
+            cur = conn.execute(
+                "INSERT INTO persons (name, ignored, created_at, updated_at) VALUES (?, 0, ?, ?)",
+                (clean, now, now),
+            )
+            row = conn.execute("SELECT * FROM persons WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            return dict(row)
+
+    def rename_person(self, person_id: int, new_name: str) -> Optional[Dict[str, Any]]:
+        clean = new_name.strip()
+        if not clean:
+            raise ValueError("Name darf nicht leer sein.")
+        now = _utc_now()
+        with self._connect() as conn:
+            cur_row = conn.execute("SELECT * FROM persons WHERE id = ?", (person_id,)).fetchone()
+            if cur_row is None:
+                return None
+            # Prüfen, ob eine andere Person bereits genau diesen Namen hat -> sauber zusammenführen (Merge)
+            other = conn.execute(
+                "SELECT * FROM persons WHERE name = ? COLLATE NOCASE AND id != ? LIMIT 1",
+                (clean, person_id),
+            ).fetchone()
+            if other is not None:
+                target_id = int(other["id"])
+                conn.execute(
+                    "UPDATE person_age_sets SET person_id = ?, updated_at = ? WHERE person_id = ?",
+                    (target_id, now, person_id),
+                )
+                conn.execute(
+                    "UPDATE faces SET person_id = ?, updated_at = ? WHERE person_id = ?",
+                    (target_id, now, person_id),
+                )
+                conn.execute("DELETE FROM persons WHERE id = ?", (person_id,))
+                conn.execute(
+                    "UPDATE persons SET name = ?, ignored = 0, updated_at = ? WHERE id = ?",
+                    (clean, now, target_id),
+                )
+                row = conn.execute("SELECT * FROM persons WHERE id = ?", (target_id,)).fetchone()
+                return dict(row) if row else None
+
+            conn.execute(
+                "UPDATE persons SET name = ?, updated_at = ? WHERE id = ?",
+                (clean, now, person_id),
+            )
+            row = conn.execute("SELECT * FROM persons WHERE id = ?", (person_id,)).fetchone()
+            return dict(row) if row else None
+
+    def delete_person(self, person_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE faces
+                SET person_id = NULL, age_set_id = NULL, status = 'unassigned',
+                    match_confidence = 0.0, updated_at = ?
+                WHERE person_id = ?
+                """,
+                (_utc_now(), person_id),
+            )
+            conn.execute("DELETE FROM persons WHERE id = ?", (person_id,))
+
+    def create_or_get_age_set(
+        self,
+        person_id: int,
+        age_group: str = "allgemein",
+        label: str = "",
+        year_from: Optional[int] = None,
+        year_to: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        valid_groups = {"baby", "kleinkind", "kind", "teenager", "erwachsener", "allgemein"}
+        grp = (age_group or "allgemein").strip().lower()
+        if grp not in valid_groups:
+            grp = "allgemein"
+        lbl = label.strip()
+        now = _utc_now()
+        cols = "id, person_id, age_group, label, year_from, year_to, sample_count, created_at, updated_at"
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT {cols} FROM person_age_sets
+                WHERE person_id = ? AND age_group = ? AND label = ?
+                LIMIT 1
+                """,
+                (person_id, grp, lbl),
+            ).fetchone()
+            if row is not None:
+                if year_from is not None or year_to is not None:
+                    conn.execute(
+                        "UPDATE person_age_sets SET year_from = COALESCE(?, year_from), year_to = COALESCE(?, year_to), updated_at = ? WHERE id = ?",
+                        (year_from, year_to, now, row["id"]),
+                    )
+                    row = conn.execute(f"SELECT {cols} FROM person_age_sets WHERE id = ?", (row["id"],)).fetchone()
+                return dict(row)
+            cur = conn.execute(
+                """
+                INSERT INTO person_age_sets (
+                    person_id, age_group, label, year_from, year_to, sample_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (person_id, grp, lbl, year_from, year_to, now, now),
+            )
+            row = conn.execute(f"SELECT {cols} FROM person_age_sets WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            return dict(row)
+
+    def update_age_set_group(self, age_set_id: int, new_age_group: str) -> Optional[Dict[str, Any]]:
+        """Ändert die Altersstufe eines Sets (führt bei Duplikat derselben Person sauber zusammen)."""
+        valid_groups = {"baby", "kleinkind", "kind", "teenager", "erwachsener", "allgemein"}
+        grp = (new_age_group or "").strip().lower()
+        if grp not in valid_groups:
+            raise ValueError("Ungültige Altersstufe.")
+        now = _utc_now()
+        cols = "id, person_id, age_group, label, year_from, year_to, sample_count, created_at, updated_at"
+        with self._connect() as conn:
+            cur = conn.execute(f"SELECT {cols} FROM person_age_sets WHERE id = ?", (age_set_id,)).fetchone()
+            if cur is None:
+                return None
+            pid = int(cur["person_id"])
+            lbl = cur["label"] or ""
+            existing = conn.execute(
+                f"SELECT {cols} FROM person_age_sets WHERE person_id = ? AND age_group = ? AND label = ? AND id != ? LIMIT 1",
+                (pid, grp, lbl, age_set_id),
+            ).fetchone()
+            if existing is not None:
+                target_sid = int(existing["id"])
+                conn.execute(
+                    "UPDATE faces SET age_set_id = ?, updated_at = ? WHERE age_set_id = ?",
+                    (target_sid, now, age_set_id),
+                )
+                conn.execute("DELETE FROM person_age_sets WHERE id = ?", (age_set_id,))
+                row = conn.execute(f"SELECT {cols} FROM person_age_sets WHERE id = ?", (target_sid,)).fetchone()
+                return dict(row) if row else None
+
+            conn.execute(
+                "UPDATE person_age_sets SET age_group = ?, updated_at = ? WHERE id = ?",
+                (grp, now, age_set_id),
+            )
+            row = conn.execute(f"SELECT {cols} FROM person_age_sets WHERE id = ?", (age_set_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_all_persons_with_sets(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            persons = conn.execute(
+                "SELECT * FROM persons WHERE ignored = 0 ORDER BY name COLLATE NOCASE ASC"
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for p in persons:
+                pid = int(p["id"])
+                sets = conn.execute(
+                    """
+                    SELECT s.id, s.person_id, s.age_group, s.label, s.year_from, s.year_to, s.sample_count,
+                           (SELECT COUNT(*) FROM faces f WHERE f.age_set_id = s.id AND f.status IN ('confirmed', 'auto')) AS face_count
+                    FROM person_age_sets s
+                    WHERE s.person_id = ?
+                    ORDER BY s.id ASC
+                    """,
+                    (pid,),
+                ).fetchall()
+                photo_count = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(DISTINCT image_id)
+                        FROM faces
+                        WHERE person_id = ? AND status IN ('confirmed', 'auto')
+                        """,
+                        (pid,),
+                    ).fetchone()[0]
+                )
+                cover = conn.execute(
+                    """
+                    SELECT crop_name FROM faces
+                    WHERE person_id = ? AND status IN ('confirmed', 'auto') AND crop_name != ''
+                    ORDER BY CASE WHEN status = 'confirmed' THEN 0 ELSE 1 END, det_score DESC, blur_score DESC
+                    LIMIT 1
+                    """,
+                    (pid,),
+                ).fetchone()
+                item = dict(p)
+                item["photo_count"] = photo_count
+                item["cover_crop"] = cover["crop_name"] if cover else ""
+                item["age_sets"] = [dict(s) for s in sets]
+                out.append(item)
+            out.sort(key=lambda x: (-x["photo_count"], x["name"].lower()))
+            return out
+
+    def get_all_faces_with_embeddings(self) -> List[Dict[str, Any]]:
+        """Liefert alle nicht-ignorierten Gesichter mit Embeddings & Aufnahmejahr für Matching/Clustering."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.id, f.image_id, f.embedding_blob, f.person_id, f.age_set_id,
+                       f.status, f.cluster_id, f.match_confidence,
+                       i.exif_date, i.mtime_iso
+                FROM faces f
+                JOIN images i ON i.id = f.image_id
+                WHERE f.status != 'ignored'
+                ORDER BY f.id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_all_age_sets_raw(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*, p.name AS person_name
+                FROM person_age_sets s
+                JOIN persons p ON p.id = s.person_id
+                WHERE p.ignored = 0
+                ORDER BY s.id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_age_set_centroid(
+        self,
+        age_set_id: int,
+        centroid_blob: Optional[bytes],
+        sample_count: int,
+        year_from: Optional[int] = None,
+        year_to: Optional[int] = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE person_age_sets
+                SET centroid_blob = ?, sample_count = ?,
+                    year_from = COALESCE(year_from, ?),
+                    year_to = COALESCE(year_to, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (centroid_blob, sample_count, year_from, year_to, _utc_now(), age_set_id),
+            )
+
+    def bulk_apply_face_matching(
+        self,
+        assignments: List[tuple[int, Optional[int], Optional[int], float, str, Optional[int]]],
+    ) -> None:
+        """
+        Aktualisiert Status/Zuordnung/Cluster für nicht manuell bestätigte Gesichter in einer Transaktion.
+        Tupel: (face_id, person_id, age_set_id, match_confidence, status, cluster_id)
+        """
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                UPDATE faces
+                SET person_id = ?, age_set_id = ?, match_confidence = ?,
+                    status = ?, cluster_id = ?, updated_at = ?
+                WHERE id = ? AND status NOT IN ('confirmed', 'ignored')
+                """,
+                [
+                    (pid, sid, conf, st, cid, now, fid)
+                    for (fid, pid, sid, conf, st, cid) in assignments
+                ],
+            )
+
+    def get_face_clusters(self, *, min_size: int = 8, include_rare: bool = False) -> List[Dict[str, Any]]:
+        effective_min = 2 if include_rare else max(2, int(min_size))
+        with self._connect() as conn:
+            groups = conn.execute(
+                """
+                SELECT cluster_id, COUNT(*) AS face_count, COUNT(DISTINCT image_id) AS photo_count
+                FROM faces
+                WHERE status = 'unassigned' AND cluster_id IS NOT NULL
+                GROUP BY cluster_id
+                HAVING COUNT(*) >= ?
+                ORDER BY face_count DESC, cluster_id ASC
+                LIMIT 60
+                """,
+                (effective_min,),
+            ).fetchall()
+
+            clusters: List[Dict[str, Any]] = []
+            for g in groups:
+                cid = int(g["cluster_id"])
+                samples = conn.execute(
+                    """
+                    SELECT f.id, f.image_id, f.crop_name, f.det_score, f.blur_score,
+                           i.exif_date, i.mtime_iso, i.file_name
+                    FROM faces f
+                    JOIN images i ON i.id = f.image_id
+                    WHERE f.status = 'unassigned' AND f.cluster_id = ?
+                    ORDER BY f.det_score DESC, f.blur_score DESC, f.id ASC
+                    LIMIT 6
+                    """,
+                    (cid,),
+                ).fetchall()
+                years = sorted(
+                    {
+                        (s["exif_date"] or s["mtime_iso"] or "")[:4]
+                        for s in samples
+                        if (s["exif_date"] or s["mtime_iso"] or "")[:4].isdigit()
+                    }
+                )
+                clusters.append(
+                    {
+                        "cluster_id": cid,
+                        "face_count": int(g["face_count"]),
+                        "photo_count": int(g["photo_count"]),
+                        "year_min": int(years[0]) if years else None,
+                        "year_max": int(years[-1]) if years else None,
+                        "samples": [dict(s) for s in samples],
+                    }
+                )
+            return clusters
+
+    def get_cluster_samples(
+        self,
+        cluster_id: int,
+        *,
+        limit: int = 12,
+        offset: int = 0,
+    ) -> tuple[List[Dict[str, Any]], int]:
+        """Liefert weitere Gesichts-Samples eines Clusters seitenweise nach."""
+        with self._connect() as conn:
+            total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM faces WHERE status = 'unassigned' AND cluster_id = ?",
+                    (cluster_id,),
+                ).fetchone()[0]
+            )
+            rows = conn.execute(
+                """
+                SELECT f.id, f.image_id, f.crop_name, f.det_score, f.blur_score,
+                       i.exif_date, i.mtime_iso, i.file_name
+                FROM faces f
+                JOIN images i ON i.id = f.image_id
+                WHERE f.status = 'unassigned' AND f.cluster_id = ?
+                ORDER BY f.det_score DESC, f.blur_score DESC, f.id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (cluster_id, limit, offset),
+            ).fetchall()
+            return [dict(r) for r in rows], total
+
+    def get_cluster_faces_with_embeddings(self, cluster_id: int) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, embedding_blob
+                FROM faces
+                WHERE status = 'unassigned' AND cluster_id = ?
+                ORDER BY id ASC
+                """,
+                (cluster_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_next_cluster_id(self) -> int:
+        with self._connect() as conn:
+            val = conn.execute("SELECT COALESCE(MAX(cluster_id), 0) FROM faces").fetchone()[0]
+            return int(val) + 1
+
+    def apply_cluster_split(self, updates: List[tuple[int, Optional[int]]]) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE faces SET cluster_id = ?, updated_at = ? WHERE id = ? AND status = 'unassigned'",
+                [(cid, now, fid) for (fid, cid) in updates],
+            )
+
+    def get_suggested_faces(self, limit: int = 60) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.id, f.image_id, f.crop_name, f.person_id, f.age_set_id,
+                       f.match_confidence, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
+                       p.name AS person_name,
+                       s.age_group, s.label AS age_label,
+                       i.file_name, i.exif_date, i.mtime_iso, i.thumbnail_name
+                FROM faces f
+                LEFT JOIN persons p ON p.id = f.person_id
+                LEFT JOIN person_age_sets s ON s.id = f.age_set_id
+                JOIN images i ON i.id = f.image_id
+                WHERE f.status = 'suggested'
+                ORDER BY f.match_confidence DESC, f.id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def assign_cluster_to_person(self, cluster_id: int, person_id: int, age_set_id: int) -> int:
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE faces
+                SET person_id = ?, age_set_id = ?, status = 'confirmed',
+                    match_confidence = 1.0, cluster_id = NULL, updated_at = ?
+                WHERE status = 'unassigned' AND cluster_id = ?
+                """,
+                (person_id, age_set_id, now, cluster_id),
+            )
+            return int(cur.rowcount)
+
+    def ignore_cluster(self, cluster_id: int) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE faces
+                SET status = 'ignored', person_id = NULL, age_set_id = NULL,
+                    cluster_id = NULL, updated_at = ?
+                WHERE status = 'unassigned' AND cluster_id = ?
+                """,
+                (_utc_now(), cluster_id),
+            )
+            return int(cur.rowcount)
+
+    def decide_face(
+        self,
+        face_id: int,
+        *,
+        action: str,
+        person_id: Optional[int] = None,
+        age_set_id: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = _utc_now()
+        with self._connect() as conn:
+            if action == "confirm":
+                conn.execute(
+                    "UPDATE faces SET status = 'confirmed', cluster_id = NULL, updated_at = ? WHERE id = ?",
+                    (now, face_id),
+                )
+            elif action == "reject":
+                conn.execute(
+                    """
+                    UPDATE faces
+                    SET status = 'unassigned', person_id = NULL, age_set_id = NULL,
+                        match_confidence = 0.0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, face_id),
+                )
+            elif action == "remove_from_cluster":
+                conn.execute(
+                    """
+                    UPDATE faces
+                    SET status = 'unassigned', person_id = NULL, age_set_id = NULL,
+                        cluster_id = NULL, match_confidence = 0.0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, face_id),
+                )
+            elif action == "assign":
+                if person_id is None or age_set_id is None:
+                    raise ValueError("Für 'assign' sind person_id und age_set_id erforderlich.")
+                conn.execute(
+                    """
+                    UPDATE faces
+                    SET status = 'confirmed', person_id = ?, age_set_id = ?,
+                        match_confidence = 1.0, cluster_id = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (person_id, age_set_id, now, face_id),
+                )
+            elif action == "ignore":
+                conn.execute(
+                    """
+                    UPDATE faces
+                    SET status = 'ignored', person_id = NULL, age_set_id = NULL,
+                        cluster_id = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, face_id),
+                )
+            row = conn.execute(
+                """
+                SELECT id, image_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                       det_score, blur_score, crop_name, person_id, age_set_id,
+                       match_confidence, status, cluster_id, created_at, updated_at
+                FROM faces WHERE id = ?
+                """,
+                (face_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_faces_for_image(self, image_id: int) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.id, f.image_id, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
+                       f.det_score, f.crop_name, f.person_id, f.age_set_id,
+                       f.match_confidence, f.status,
+                       p.name AS person_name, s.age_group, s.label AS age_label
+                FROM faces f
+                LEFT JOIN persons p ON p.id = f.person_id
+                LEFT JOIN person_age_sets s ON s.id = f.age_set_id
+                WHERE f.image_id = ? AND f.status != 'ignored'
+                ORDER BY f.bbox_x ASC
+                """,
+                (image_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def search_photos_by_persons(
+        self,
+        *,
+        person_ids: List[int],
+        age_group: str = "",
+        year: str = "",
+        limit: int = 60,
+        offset: int = 0,
+    ) -> tuple[List[Dict[str, Any]], int]:
+        """Findet alle Fotos, auf denen ALLE angegebenen Personen gemeinsam vorkommen (AND-Filter, O(log N) via Covering-Index)."""
+        if not person_ids:
+            return [], 0
+        unique_ids = sorted({int(pid) for pid in person_ids})
+        age_clean = age_group.strip().lower()
+
+        with self._connect() as conn:
+            # 1. Direkt über den Covering-Index faces(person_id, status, image_id) die passenden image_ids bestimmen
+            #    (liest niemals embedding_blob -> < 2 ms statt O(N*M) Nested-Loop!)
+            matched_sets: List[set[int]] = []
+            for pid in unique_ids:
+                if age_clean and len(unique_ids) == 1:
+                    rows = conn.execute(
+                        """
+                        SELECT DISTINCT f.image_id
+                        FROM faces f
+                        JOIN person_age_sets s ON s.id = f.age_set_id
+                        WHERE f.person_id = ?
+                          AND f.status IN ('confirmed', 'auto')
+                          AND s.age_group = ?
+                        """,
+                        (pid, age_clean),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT DISTINCT image_id
+                        FROM faces
+                        WHERE person_id = ? AND status IN ('confirmed', 'auto')
+                        """,
+                        (pid,),
+                    ).fetchall()
+                matched_sets.append({int(r[0]) for r in rows})
+
+            common_ids = set.intersection(*matched_sets) if matched_sets else set()
+            if not common_ids:
+                return [], 0
+
+            # 2. Bilder effizient über PRIMARY KEY (id IN ...) laden & optional nach Jahr filtern
+            id_list = sorted(common_ids)
+            # In Chunks abfragen falls > 900 IDs (SQLite Parameter-Limit)
+            all_rows: List[Dict[str, Any]] = []
+            yr_clean = year.strip()
+            for start in range(0, len(id_list), 900):
+                chunk = id_list[start : start + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                clauses = [
+                    f"id IN ({placeholders})",
+                    "target_path != ''",
+                    "status != 'duplicate'",
+                ]
+                params: List[Any] = list(chunk)
+                if yr_clean:
+                    clauses.append(
+                        "(substr(exif_date, 1, 4) = ? OR (exif_date = '' AND substr(mtime_iso, 1, 4) = ?))"
+                    )
+                    params.extend([yr_clean, yr_clean])
+                rows = conn.execute(
+                    f"SELECT * FROM images WHERE {' AND '.join(clauses)}",
+                    params,
+                ).fetchall()
+                all_rows.extend(dict(r) for r in rows)
+
+            all_rows.sort(
+                key=lambda r: ((r.get("exif_date") or r.get("mtime_iso") or ""), int(r["id"])),
+                reverse=True,
+            )
+            total = len(all_rows)
+            return all_rows[offset : offset + limit], total

@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from app import __version__
 from app.analyzer import fetch_strata_models
-from app.config import AppConfig, MAPS_DIR, STATIC_DIR, THUMBNAILS_DIR, load_config, save_config
+from app.config import AppConfig, FACE_CROPS_DIR, MAPS_DIR, STATIC_DIR, THUMBNAILS_DIR, load_config, save_config
 from app.copier import (
     cleanup_previous_target_copy,
     copy_image_safely,
@@ -25,6 +25,8 @@ from app.copier import (
     preview_video_target_path,
 )
 from app.database import Database
+from app.face_matcher import split_face_cluster
+from app.faces import get_face_engine_status
 from app.tagger import get_exiftool_status, write_metadata_to_copy
 from app.worker import ProcessingWorker
 
@@ -93,6 +95,42 @@ class UpdateTagsRequest(BaseModel):
     keywords: list[str]
     description: str = ""
     write_to_copy: bool = True
+
+
+class FaceScanRequest(BaseModel):
+    category_filter: Literal["wichtig", "not_unwichtig", "all"] = "wichtig"
+    rescan_all: bool = False
+
+
+class AssignClusterRequest(BaseModel):
+    person_id: Optional[int] = None
+    person_name: str = ""
+    age_group: Literal["baby", "kleinkind", "kind", "teenager", "erwachsener", "allgemein"] = "allgemein"
+    label: str = ""
+    year_from: Optional[int] = None
+    year_to: Optional[int] = None
+    recluster: bool = True
+
+
+class FaceDecisionRequest(BaseModel):
+    action: Literal["confirm", "reject", "assign", "ignore", "remove_from_cluster"]
+    person_id: Optional[int] = None
+    person_name: str = ""
+    age_group: Literal["baby", "kleinkind", "kind", "teenager", "erwachsener", "allgemein"] = "allgemein"
+    recluster: bool = False
+
+
+class RenamePersonRequest(BaseModel):
+    name: str
+
+
+class SplitClusterRequest(BaseModel):
+    parts: int = 2
+
+
+class UpdateAgeSetRequest(BaseModel):
+    age_group: Literal["baby", "kleinkind", "kind", "teenager", "erwachsener", "allgemein"]
+    recluster: bool = True
 
 
 # --- Hauptseite ---
@@ -593,6 +631,233 @@ async def reveal_in_explorer(image_id: int, which: Literal["target", "source"] =
         raise HTTPException(status_code=404, detail="Datei nicht gefunden.")
     subprocess.Popen(["explorer.exe", f"/select,{str(p)}"])
     return {"opened": str(p)}
+
+
+@app.get("/api/images/{image_id}/faces")
+async def get_image_faces(image_id: int) -> Dict[str, Any]:
+    return {"faces": db.get_faces_for_image(image_id)}
+
+
+# --- Gesichts- & Personenerkennung (separater Lauf im Tab „Personensuche“, rein in picscan.db) ---
+
+
+@app.get("/api/faces/status")
+async def get_faces_status() -> Dict[str, Any]:
+    cfg = load_config()
+    return {
+        "engine": get_face_engine_status(use_gpu=cfg.face_use_gpu),
+        "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size),
+        "worker": worker.get_status_snapshot(),
+    }
+
+
+@app.post("/api/faces/scan")
+async def start_faces_scan(req: FaceScanRequest = FaceScanRequest()) -> Dict[str, Any]:
+    try:
+        await worker.start_face_scan(
+            category_filter=req.category_filter,
+            rescan_all=req.rescan_all,
+        )
+        return {"started": True, "status": worker.get_status_snapshot()}
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/faces/cluster")
+async def recluster_faces() -> Dict[str, Any]:
+    try:
+        res = await worker.run_face_clustering()
+        cfg = load_config()
+        return {
+            "result": res,
+            "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size),
+        }
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/faces/reset")
+async def reset_faces_data() -> Dict[str, Any]:
+    if worker.is_running():
+        raise HTTPException(status_code=400, detail="Bitte zuerst den laufenden Vorgang abbrechen.")
+    db.reset_face_scan_flags()
+    cfg = load_config()
+    return {
+        "cleared": True,
+        "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size),
+    }
+
+
+@app.get("/api/faces/crops/{crop_name}")
+async def get_face_crop(crop_name: str) -> FileResponse:
+    safe_name = Path(crop_name).name
+    path = (FACE_CROPS_DIR / safe_name).resolve()
+    try:
+        path.relative_to(FACE_CROPS_DIR.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Ungültiger Dateiname.") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Gesichtsausschnitt nicht gefunden.")
+    return FileResponse(str(path), media_type="image/jpeg")
+
+
+@app.get("/api/faces/clusters")
+async def list_face_clusters(include_rare: bool = Query(default=False)) -> Dict[str, Any]:
+    cfg = load_config()
+    clusters = db.get_face_clusters(min_size=cfg.face_min_cluster_size, include_rare=include_rare)
+    return {"clusters": clusters, "min_cluster_size": cfg.face_min_cluster_size}
+
+
+@app.get("/api/faces/clusters/{cluster_id}/samples")
+async def list_cluster_samples(
+    cluster_id: int,
+    limit: int = Query(default=12, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> Dict[str, Any]:
+    items, total = db.get_cluster_samples(cluster_id, limit=limit, offset=offset)
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@app.post("/api/faces/clusters/{cluster_id}/assign")
+async def assign_face_cluster(cluster_id: int, req: AssignClusterRequest) -> Dict[str, Any]:
+    if req.person_id is not None:
+        pid = int(req.person_id)
+    elif req.person_name.strip():
+        person = db.create_person(req.person_name)
+        pid = int(person["id"])
+    else:
+        raise HTTPException(status_code=400, detail="Bitte eine bestehende Person wählen oder einen neuen Namen eingeben.")
+
+    age_set = db.create_or_get_age_set(
+        pid,
+        age_group=req.age_group,
+        label=req.label,
+        year_from=req.year_from,
+        year_to=req.year_to,
+    )
+    updated_count = db.assign_cluster_to_person(cluster_id, pid, int(age_set["id"]))
+    match_res: Optional[Dict[str, int]] = None
+    if req.recluster and not worker.is_running():
+        match_res = await worker.run_face_clustering()
+    cfg = load_config()
+    return {
+        "assigned": updated_count,
+        "person_id": pid,
+        "age_set": age_set,
+        "recluster": match_res,
+        "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size),
+    }
+
+
+@app.post("/api/faces/clusters/{cluster_id}/ignore")
+async def ignore_face_cluster(cluster_id: int) -> Dict[str, Any]:
+    ignored = db.ignore_cluster(cluster_id)
+    cfg = load_config()
+    return {
+        "ignored": ignored,
+        "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size),
+    }
+
+
+@app.post("/api/faces/clusters/{cluster_id}/split")
+async def split_cluster_endpoint(cluster_id: int, req: SplitClusterRequest = SplitClusterRequest()) -> Dict[str, Any]:
+    """Teilt einen gemischten Cluster (z. B. Geschwister) gezielt in 2-5 neue Teil-Cluster auf."""
+    if worker.is_running():
+        raise HTTPException(status_code=400, detail="Während eines laufenden Vorgangs nicht möglich.")
+    try:
+        res = await asyncio.to_thread(split_face_cluster, db, cluster_id, parts=req.parts)
+        cfg = load_config()
+        return {
+            "split": res,
+            "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size),
+        }
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/faces/suggestions")
+async def list_face_suggestions(limit: int = Query(default=60, ge=1, le=200)) -> Dict[str, Any]:
+    return {"items": db.get_suggested_faces(limit=limit)}
+
+
+@app.post("/api/faces/{face_id}/decide")
+async def decide_single_face(face_id: int, req: FaceDecisionRequest) -> Dict[str, Any]:
+    pid = req.person_id
+    sid: Optional[int] = None
+    if req.action == "assign":
+        if pid is None:
+            if not req.person_name.strip():
+                raise HTTPException(status_code=400, detail="Bitte eine Person angeben.")
+            pid = int(db.create_person(req.person_name)["id"])
+        age_set = db.create_or_get_age_set(pid, age_group=req.age_group)
+        sid = int(age_set["id"])
+
+    updated = db.decide_face(face_id, action=req.action, person_id=pid, age_set_id=sid)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Gesicht nicht gefunden.")
+
+    match_res: Optional[Dict[str, int]] = None
+    if req.recluster and not worker.is_running():
+        match_res = await worker.run_face_clustering()
+    cfg = load_config()
+    return {
+        "face": updated,
+        "recluster": match_res,
+        "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size),
+    }
+
+
+@app.get("/api/persons")
+async def list_persons() -> Dict[str, Any]:
+    return {"persons": db.get_all_persons_with_sets()}
+
+
+@app.patch("/api/persons/{person_id}")
+async def rename_person(person_id: int, req: RenamePersonRequest) -> Dict[str, Any]:
+    try:
+        updated = db.rename_person(person_id, req.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Person nicht gefunden.")
+    return {"person": updated}
+
+
+@app.delete("/api/persons/{person_id}")
+async def delete_person(person_id: int) -> Dict[str, Any]:
+    db.delete_person(person_id)
+    cfg = load_config()
+    return {"deleted": True, "stats": db.get_face_stats(min_cluster_size=cfg.face_min_cluster_size)}
+
+
+@app.patch("/api/persons/age-sets/{age_set_id}")
+async def update_person_age_set(age_set_id: int, req: UpdateAgeSetRequest) -> Dict[str, Any]:
+    """Ändert die Altersstufe eines bestehenden Sets (z. B. versehentlich als 'Baby' gelabelt -> 'Erwachsener')."""
+    try:
+        updated = db.update_age_set_group(age_set_id, req.age_group)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Alters-Set nicht gefunden.")
+    match_res: Optional[Dict[str, int]] = None
+    if req.recluster and not worker.is_running():
+        match_res = await worker.run_face_clustering()
+    return {"age_set": updated, "recluster": match_res}
+
+
+@app.get("/api/persons/photos")
+async def get_person_photos(
+    person_ids: str = Query(default=""),
+    age_group: str = Query(default=""),
+    year: str = Query(default=""),
+    limit: int = Query(default=60, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> Dict[str, Any]:
+    ids = [int(x) for x in person_ids.split(",") if x.strip().isdigit()]
+    items, total = db.search_photos_by_persons(
+        person_ids=ids, age_group=age_group, year=year, limit=limit, offset=offset
+    )
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
 # --- Export-Report (CSV & JSON) ---

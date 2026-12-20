@@ -17,6 +17,8 @@ from app.copier import (
     resolve_video_target_root,
 )
 from app.database import Database
+from app.face_matcher import rebuild_centroids_and_match
+from app.faces import face_engine, get_face_engine_status
 from app.metadata import extract_embedded_tags, extract_gps_only
 from app.scanner import discover_image_files, is_video_file, scan_single_file
 from app.tagger import write_metadata_to_copy
@@ -884,3 +886,117 @@ class ProcessingWorker:
             self.last_error = str(exc)
             self.phase_message = f"Fehler: {exc}"
             self._broadcast("error")
+
+    async def start_face_scan(
+        self,
+        *,
+        category_filter: str = "wichtig",
+        rescan_all: bool = False,
+    ) -> None:
+        """Startet den separaten Gesichter-Scan im Tab 'Personensuche' (Standard: nur 'Wichtig'-Bilder)."""
+        if self.is_running():
+            raise RuntimeError("Es läuft bereits ein Verarbeitungsvorgang.")
+
+        cfg = load_config()
+        status = get_face_engine_status(use_gpu=cfg.face_use_gpu)
+        if not status["available"]:
+            missing = ", ".join(status.get("missing") or [])
+            raise ValueError(
+                f"Gesichtserkennung noch nicht eingerichtet (fehlt: {missing}). "
+                f"Bitte install.ps1 ausführen oder die Modelle in models/faces/ ablegen."
+            )
+
+        self._cancel_requested = False
+        self._pause_event.set()
+        self.last_error = ""
+        self._started_at = time.monotonic()
+        self._processed_this_run = 0
+        self._total_this_run = 0
+        self._discovered_total = 0
+        self._scanned_count = 0
+        self.current_item = None
+
+        self._task = asyncio.create_task(
+            self._run_face_scan(cfg, category_filter=category_filter, rescan_all=rescan_all)
+        )
+
+    async def _run_face_scan(
+        self,
+        cfg: AppConfig,
+        *,
+        category_filter: str = "wichtig",
+        rescan_all: bool = False,
+    ) -> None:
+        try:
+            self.state = "scanning_faces"
+            self.phase_message = "Suche archivierte Bilder für den Gesichter-Scan..."
+            self._broadcast("status")
+
+            candidates = self.db.get_images_for_face_scan(
+                category_filter=category_filter,
+                rescan_all=rescan_all,
+            )
+            self._total_this_run = len(candidates)
+            self._discovered_total = len(candidates)
+            self._started_at = time.monotonic()
+            self._broadcast("status")
+
+            total_faces_found = 0
+            for seq, rec in enumerate(candidates, start=1):
+                if not await self._wait_if_paused():
+                    self.state = "cancelled"
+                    self.phase_message = "Gesichter-Scan abgebrochen (bisherige Ergebnisse bleiben gespeichert)."
+                    self._broadcast("status")
+                    return
+
+                img_id = int(rec["id"])
+                target_p = Path(rec["target_path"]) if rec.get("target_path") else None
+                source_p = Path(rec["source_path"]) if rec.get("source_path") else None
+                fpath = target_p if (target_p and target_p.is_file()) else source_p
+                self._scanned_count = seq
+                self.phase_message = f"Erkenne Gesichter ({seq}/{len(candidates)}): {rec['file_name']}"
+
+                if fpath and fpath.is_file():
+                    try:
+                        detected = await asyncio.to_thread(
+                            face_engine.extract_faces_from_image,
+                            fpath,
+                            image_id=img_id,
+                            use_gpu=cfg.face_use_gpu,
+                            det_thresh=cfg.face_det_threshold,
+                            min_face_px=cfg.face_min_size_px,
+                        )
+                        self.db.replace_faces_for_image(img_id, detected)
+                        total_faces_found += len(detected)
+                    except Exception as exc:
+                        self.last_error = f"Gesichter-Scan Fehler bei {rec['file_name']}: {exc}"
+
+                self._processed_this_run = seq
+                if seq % 5 == 0 or seq == len(candidates):
+                    self._broadcast("progress")
+
+            self.phase_message = "Gruppiere Gesichter & aktualisiere Personenzuordnungen..."
+            self._broadcast("status")
+            match_res = await asyncio.to_thread(rebuild_centroids_and_match, self.db, cfg)
+
+            self.state = "completed"
+            self.phase_message = (
+                f"Gesichter-Scan abgeschlossen ({len(candidates)} Bilder geprüft, "
+                f"{total_faces_found} Gesichter erkannt, "
+                f"{match_res['auto_assigned']} automatisch zugeordnet, "
+                f"{match_res['clusters']} neue Cluster, "
+                f"{match_res['suggested']} Vorschläge)."
+            )
+            self._broadcast("completed")
+        except Exception as exc:
+            self.state = "error"
+            self.last_error = str(exc)
+            self.phase_message = f"Fehler beim Gesichter-Scan: {exc}"
+            self._broadcast("error")
+
+    async def run_face_clustering(self) -> Dict[str, int]:
+        """Berechnet Prototypen, Auto-Zuordnung und Cluster in Sekunden neu (ohne Bildlesen)."""
+        if self.is_running():
+            raise RuntimeError("Während eines laufenden Vorgangs kann nicht neu geclustert werden.")
+        cfg = load_config()
+        return await asyncio.to_thread(rebuild_centroids_and_match, self.db, cfg)
