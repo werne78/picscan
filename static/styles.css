@@ -780,40 +780,260 @@ input:focus, select:focus, textarea:focus {
   border-radius: 6px;
 }
 
-/* Personensuche Platzhalter */
-.placeholder-card {
-  text-align: center;
-  padding: 48px 24px;
-}
-.placeholder-icon {
-  width: 76px;
-  height: 76px;
-  margin: 0 auto 16px;
-  border-radius: 50%;
-  background: rgba(59, 130, 246, 0.14);
-  border: 1px solid rgba(59, 130, 246, 0.35);
-  color: var(--primary);
+/* Personensuche & Gesichtszuordnung */
+.people-subnav {
   display: flex;
-  align-items: center;
-  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
-.placeholder-features {
+
+.persons-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 14px;
-  max-width: 820px;
-  margin: 24px auto 0;
-  text-align: left;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 12px;
 }
-@media (max-width: 780px) {
-  .placeholder-features { grid-template-columns: 1fr; }
-}
-.placeholder-feature {
-  background: var(--bg);
+.persons-grid .empty-state { grid-column: 1 / -1; }
+
+.person-card {
+  position: relative;
+  background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius);
+  padding: 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  transition: border-color 0.15s ease, transform 0.12s ease, background 0.15s ease;
+  min-width: 0;
+}
+.person-edit-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  font-size: 0.78rem;
+  opacity: 0.75;
+  transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.person-edit-btn:hover {
+  opacity: 1;
+  color: var(--text);
+  border-color: var(--primary);
+}
+.person-card:hover { border-color: var(--primary); transform: translateY(-2px); }
+.person-card.selected {
+  border-color: var(--accent);
+  background: rgba(14, 165, 233, 0.12);
+  box-shadow: 0 0 0 2px rgba(14, 165, 233, 0.22);
+}
+.person-avatar {
+  width: 86px;
+  height: 86px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 2px solid var(--border);
+  background: #0b0e13;
+}
+.person-name {
+  font-weight: 700;
+  font-size: 0.94rem;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.person-age-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+.age-badge-editable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+.age-badge-editable:hover {
+  border-color: var(--primary);
+  color: var(--text);
+}
+
+.clusters-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cluster-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
   padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 12px;
+}
+.cluster-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cluster-samples {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.cluster-sample-item {
+  position: relative;
+  display: inline-block;
+}
+.cluster-sample-item img {
+  width: 82px;
+  height: 82px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: #0b0e13;
+  cursor: zoom-in;
+  display: block;
+}
+.cluster-sample-item img:hover {
+  border-color: var(--primary);
+}
+.sample-remove-btn {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid rgba(239, 68, 68, 0.7);
+  background: rgba(15, 23, 42, 0.92);
+  color: #fca5a5;
+  font-size: 0.7rem;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.sample-remove-btn:hover {
+  background: var(--danger);
+  color: #fff;
+}
+
+.pinsp-face-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.76rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.pinsp-face-chip button {
+  background: transparent;
+  border: none;
+  color: #fca5a5;
+  cursor: pointer;
+  font-size: 0.75rem;
+  padding: 0 2px;
+  line-height: 1;
+}
+.pinsp-face-chip button:hover {
+  color: #fff;
+}
+
+.face-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 14, 0.78);
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+.face-modal-card {
+  width: min(860px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+}
+.cluster-assign-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.cluster-assign-row input[type="text"] { min-width: 170px; flex: 1; }
+.cluster-assign-row select { min-width: 150px; }
+
+.suggestion-card {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  gap: 18px;
+  align-items: start;
+}
+@media (max-width: 780px) {
+  .suggestion-card { grid-template-columns: 1fr; }
+}
+.suggestion-crop {
+  width: 160px;
+  height: 160px;
+  border-radius: 12px;
+  object-fit: cover;
+  border: 2px solid var(--primary);
+  background: #0b0e13;
+}
+.suggestion-context-img {
+  max-width: 100%;
+  max-height: 240px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  object-fit: contain;
+  background: #0a0d12;
+  margin-top: 10px;
+}
+
+.face-overlay-wrap {
+  position: relative;
+}
+.face-boxes-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.face-box-marker {
+  position: absolute;
+  border: 2px solid #38bdf8;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.65);
+}
+.face-box-label {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  background: rgba(15, 23, 42, 0.88);
+  color: #e2e8f0;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
 }

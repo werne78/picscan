@@ -23,6 +23,7 @@ from app.copier import (
     preview_video_target_path,
 )
 from app.database import Database
+from app.face_matcher import rebuild_centroids_and_match
 from app.geocoder import reverse_geocode
 from app.metadata import _extract_gps_coords, extract_image_metadata, extract_video_metadata
 from app.scanner import discover_image_files, scan_single_file
@@ -504,6 +505,100 @@ class TestPicScan(unittest.TestCase):
             repair_keywords(["LÃ¤cheln", "L\ufffdcheln", "Urlaub", "Frhstck"]),
             ["Lächeln", "Urlaub", "Frühstück"],
         )
+
+    def test_face_clustering_age_sets_and_person_search(self) -> None:
+        import numpy as np
+
+        db = Database(self.tmp / "faces.db")
+        # 4 wichtige Fotos + 1 unwichtiges Foto
+        img_ids = []
+        for idx, (cat, yr) in enumerate([
+            ("wichtig", "2016"),
+            ("wichtig", "2016"),
+            ("wichtig", "2023"),
+            ("wichtig", "2023"),
+            ("unwichtig", "2023"),
+        ]):
+            p = self.src / f"f_{idx}.jpg"
+            _create_test_image(p, color=(100 + idx * 10, 120, 140))
+            info = scan_single_file(p, self.src)
+            info["exif_date"] = f"{yr}-06-15 12:00:00"
+            iid, _ = db.upsert_scanned_image(info)
+            db.save_analysis(
+                iid,
+                ai_category=cat,
+                ai_subcategory="Familie",
+                ai_confidence=0.95,
+                ai_tag="familie",
+                ai_keywords=["Familie"],
+                ai_description="Test",
+                ai_reason="Test",
+                ai_model="test",
+                final_category=cat,
+                status="copied",
+            )
+            db.mark_copied(iid, str(self.dst / cat / yr / p.name), status="copied")
+            img_ids.append(iid)
+
+        # Nur "wichtig"-Bilder dürfen im Gesichter-Scan landen
+        scan_list = db.get_images_for_face_scan(category_filter="wichtig")
+        self.assertEqual(len(scan_list), 4)
+
+        # Orthogonale 512-D Basisvektoren: Max-Baby, Max-Kind, Lisa, seltener Passant
+        v_baby = np.zeros(512, dtype=np.float32); v_baby[0] = 1.0
+        v_kind = np.zeros(512, dtype=np.float32); v_kind[1] = 1.0
+        v_lisa = np.zeros(512, dtype=np.float32); v_lisa[2] = 1.0
+        v_rare = np.zeros(512, dtype=np.float32); v_rare[3] = 1.0
+
+        def _mk_face(vec: np.ndarray, noise: float = 0.02) -> dict:
+            v = vec.copy()
+            v[10] += noise
+            v /= np.linalg.norm(v)
+            return {
+                "bbox_x": 0.1, "bbox_y": 0.1, "bbox_w": 0.2, "bbox_h": 0.2,
+                "det_score": 0.95, "blur_score": 120.0,
+                "embedding_blob": v.astype(np.float32).tobytes(),
+                "crop_name": "test.jpg",
+            }
+
+        f0 = db.replace_faces_for_image(img_ids[0], [_mk_face(v_baby, 0.01)])
+        f1 = db.replace_faces_for_image(img_ids[1], [_mk_face(v_baby, 0.02), _mk_face(v_rare, 0.01)])
+        f2 = db.replace_faces_for_image(img_ids[2], [_mk_face(v_kind, 0.01), _mk_face(v_lisa, 0.01)])
+        f3 = db.replace_faces_for_image(img_ids[3], [_mk_face(v_kind, 0.02), _mk_face(v_lisa, 0.02)])
+
+        # Max mit zwei getrennten Alters-Sets (Baby + Kind), Lisa mit 1 Set
+        p_max = db.create_person("Max")
+        s_baby = db.create_or_get_age_set(int(p_max["id"]), age_group="baby")
+        s_kind = db.create_or_get_age_set(int(p_max["id"]), age_group="kind")
+        db.decide_face(f0[0], action="assign", person_id=int(p_max["id"]), age_set_id=int(s_baby["id"]))
+        db.decide_face(f2[0], action="assign", person_id=int(p_max["id"]), age_set_id=int(s_kind["id"]))
+
+        cfg = AppConfig(face_min_cluster_size=2, face_match_threshold=0.58, face_suggest_threshold=0.45)
+        res = rebuild_centroids_and_match(db, cfg)
+        # f1[0] (Baby) + f3[0] (Kind) automatisch Max zugeordnet; Lisa (f2[1], f3[1]) -> 1 Cluster; v_rare -> Noise!
+        self.assertEqual(res["auto_assigned"], 2)
+        self.assertEqual(res["clusters"], 1)
+        self.assertEqual(res["unassigned_noise"], 1)
+
+        # Cluster (Lisa) zuordnen
+        clusters = db.get_face_clusters(min_size=2)
+        self.assertEqual(len(clusters), 1)
+        p_lisa = db.create_person("Lisa")
+        s_lisa = db.create_or_get_age_set(int(p_lisa["id"]), age_group="erwachsener")
+        db.assign_cluster_to_person(clusters[0]["cluster_id"], int(p_lisa["id"]), int(s_lisa["id"]))
+
+        # Altersstufen-Suche für Max (nur Baby -> 2 Fotos aus 2016)
+        baby_photos, baby_total = db.search_photos_by_persons(person_ids=[int(p_max["id"])], age_group="baby")
+        self.assertEqual(baby_total, 2)
+        # Multi-Person-AND-Suche (Max + Lisa -> 2 gemeinsame Fotos aus 2023)
+        both_photos, both_total = db.search_photos_by_persons(person_ids=[int(p_max["id"]), int(p_lisa["id"])])
+        self.assertEqual(both_total, 2)
+
+        # Gesichter-Reset löscht nur Gesichter/Personen, Bilder & Schlagworte bleiben intakt
+        db.reset_face_scan_flags()
+        self.assertEqual(db.get_face_stats()["total_faces"], 0)
+        self.assertEqual(len(db.get_all_persons_with_sets()), 0)
+        self.assertIsNotNone(db.get_image(img_ids[0]))
 
 
 if __name__ == "__main__":

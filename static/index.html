@@ -268,34 +268,169 @@
       </div>
     </section>
 
-    <!-- ==================== PERSONENSUCHE (PLATZHALTER) ==================== -->
+    <!-- ==================== PERSONENSUCHE ==================== -->
     <section id="tab-people" class="tab-panel">
-      <div class="card placeholder-card">
-        <div class="placeholder-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.6">
-            <circle cx="9" cy="8" r="3.5" />
-            <path d="M2.5 19.5c0-3.2 2.9-5.5 6.5-5.5s6.5 2.3 6.5 5.5" />
-            <circle cx="17" cy="9" r="2.5" />
-            <path d="M16.5 14.5c2.6.2 5 1.9 5 4.8" />
-          </svg>
+      <div class="card search-bar-card">
+        <div class="hero-header">
+          <div>
+            <h2 style="margin: 0 0 4px;">Personensuche &amp; Gesichtszuordnung</h2>
+            <p id="people-summary" class="small muted" style="margin: 0;">Lade Gesichtsdaten…</p>
+          </div>
+          <div class="action-row">
+            <span id="face-engine-badge" class="badge badge-info" style="align-self: center;">ONNX prüfe…</span>
+            <button id="btn-face-scan" class="btn btn-primary">Wichtige Bilder nach Gesichtern scannen</button>
+            <button id="btn-face-cluster" class="btn btn-secondary" title="Berechnet Altersstufen-Prototypen, automatische Zuordnung und Cluster in Sekunden neu">Zuordnung aktualisieren</button>
+            <button id="btn-face-cancel" class="btn btn-danger hidden">Abbrechen</button>
+            <button id="btn-face-reset" class="btn btn-danger-outline" title="Löscht nur Gesichter und Personen (Bilder, Schlagworte und GPS bleiben unberührt)">Gesichter zurücksetzen</button>
+          </div>
         </div>
-        <h2>Personensuche — Demnächst verfügbar</h2>
-        <p class="muted" style="max-width: 620px; margin: 8px auto 18px;">
-          Dieser Bereich ist als Platzhalter für die geplante lokale <strong>Gesichts- und Personenerkennung</strong> vorbereitet.
-          Alle Berechnungen werden wie gewohnt 100 % offline auf deinem Rechner stattfinden.
-        </p>
-        <div class="placeholder-features">
-          <div class="placeholder-feature">
-            <strong>Lokales Gesichts-Clustering</strong>
-            <span class="small muted">Automatische Gruppierung wiederkehrender Gesichter über das gesamte Zielarchiv.</span>
+
+        <div id="people-scan-progress" class="progress-wrap hidden">
+          <div class="progress-bar">
+            <div id="people-progress-fill" class="progress-fill" style="width: 0%"></div>
           </div>
-          <div class="placeholder-feature">
-            <strong>Personen benennen &amp; filtern</strong>
-            <span class="small muted">Namen einmal vergeben und alle Fotos mit bestimmten Personen oder Gruppen sofort finden.</span>
+          <div class="progress-meta">
+            <span id="people-progress-text">0 %</span>
+            <span id="people-progress-phase" class="muted"></span>
           </div>
-          <div class="placeholder-feature">
-            <strong>Altersübergreifend</strong>
-            <span class="small muted">Zusammenführen von Altersstufen (Baby, Kind, Jugendlicher, Erwachsener) pro Person.</span>
+        </div>
+
+        <div class="people-subnav">
+          <button type="button" class="chip active" data-people-view="persons">Bekannte Personen (<span id="cnt-persons">0</span>)</button>
+          <button type="button" class="chip" data-people-view="clusters">Neue Cluster zuordnen (<span id="cnt-clusters">0</span>)</button>
+          <button type="button" class="chip" data-people-view="suggestions">Unklare Vorschläge (<span id="cnt-suggestions">0</span>)</button>
+        </div>
+      </div>
+
+      <!-- Unteransicht 1: Bekannte Personen + Fotogalerie -->
+      <div id="people-view-persons">
+        <div id="persons-grid" class="persons-grid">
+          <div class="empty-state card">Noch keine Personen benannt. Starte den Gesichter-Scan und ordne unter „Neue Cluster zuordnen“ deine Hauptpersonen zu.</div>
+        </div>
+
+        <div id="person-photos-section" class="hidden" style="margin-top: 16px;">
+          <div class="card search-bar-card">
+            <div class="search-controls">
+              <strong id="person-photos-title" style="align-self: center; flex: 1;">Ausgewählte Person</strong>
+              <select id="person-filter-age">
+                <option value="">Alle Altersstufen</option>
+                <option value="baby">Baby</option>
+                <option value="kleinkind">Kleinkind</option>
+                <option value="kind">Kind</option>
+                <option value="teenager">Teenager</option>
+                <option value="erwachsener">Erwachsener</option>
+                <option value="allgemein">Allgemein</option>
+              </select>
+              <input type="text" id="person-filter-year" placeholder="Jahr (z. B. 2023)" style="width: 130px;" />
+              <button type="button" id="btn-person-rename" class="btn btn-secondary">Umbenennen</button>
+              <button type="button" id="btn-person-delete" class="btn btn-danger-outline">Löschen</button>
+              <button type="button" id="btn-person-clear-sel" class="btn btn-secondary">Auswahl aufheben</button>
+            </div>
+          </div>
+
+          <div class="search-layout" id="person-photos-layout">
+            <div>
+              <div id="person-photos-grid" class="search-grid"></div>
+              <div id="person-photos-sentinel" class="search-sentinel muted small hidden"></div>
+            </div>
+
+            <div id="person-photo-inspector" class="card search-inspector hidden">
+              <div class="inspector-header">
+                <strong id="pinsp-filename" class="mono">–</strong>
+                <button id="btn-pinsp-close" class="btn btn-secondary small-chip">✕</button>
+              </div>
+              <div class="detail-image-wrap face-overlay-wrap" style="max-height: 320px;">
+                <img id="pinsp-img" alt="Vorschau" />
+                <div id="pinsp-face-boxes" class="face-boxes-layer"></div>
+              </div>
+              <div class="inspector-actions">
+                <button id="btn-pinsp-reveal" class="btn btn-secondary">Im Explorer anzeigen</button>
+                <span id="pinsp-date" class="small muted"></span>
+              </div>
+              <div id="pinsp-faces-list" class="tag-list-inline" style="margin-top: 8px;"></div>
+              <p id="pinsp-path" class="mono small muted" style="word-break: break-all; margin-top: 8px;"></p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Unteransicht 2: Cluster-Assistent -->
+      <div id="people-view-clusters" class="hidden">
+        <div class="card search-bar-card">
+          <div class="map-meta-row" style="margin-top: 0;">
+            <span class="small muted">Seltene Personen werden automatisch ignoriert. Ordne hier häufige Gesichter einer neuen Person oder als <strong>Altersstufen-Set</strong> (Baby, Kleinkind, Kind, Teenager, Erwachsener) einer bestehenden Person zu.</span>
+            <label class="checkbox-item" style="white-space: nowrap;">
+              <input type="checkbox" id="chk-include-rare-clusters" />
+              <span>Auch seltene Cluster (≥ 2) anzeigen</span>
+            </label>
+          </div>
+        </div>
+        <div id="clusters-list" class="clusters-list">
+          <div class="empty-state card">Keine unbenannten häufigen Cluster vorhanden.</div>
+        </div>
+      </div>
+
+      <!-- Unteransicht 3: Interaktiver Konflikt- / Vorschlags-Assistent -->
+      <div id="people-view-suggestions" class="hidden">
+        <div id="suggestions-container" class="card">
+          <div class="empty-state">Aktuell keine unklaren Zuordnungsvorschläge vorhanden.</div>
+        </div>
+      </div>
+
+      <!-- Kontext-Vorschau-Modal für Cluster-Samples -->
+      <div id="face-preview-modal" class="face-modal-backdrop hidden">
+        <div class="card face-modal-card">
+          <div class="inspector-header">
+            <strong id="fmodal-title" class="mono">–</strong>
+            <button type="button" id="btn-fmodal-close" class="btn btn-secondary small-chip">✕</button>
+          </div>
+          <div class="detail-image-wrap" style="max-height: 68vh;">
+            <img id="fmodal-img" alt="Vollbild-Vorschau" style="max-height: 66vh;" />
+          </div>
+          <div class="inspector-actions" style="margin-bottom: 10px;">
+            <span id="fmodal-meta" class="small muted"></span>
+            <button type="button" id="btn-fmodal-remove" class="btn btn-danger-outline hidden">Aus diesem Cluster entfernen</button>
+          </div>
+          <div id="fmodal-assign-row" class="cluster-assign-row hidden" style="padding-top: 10px; border-top: 1px solid var(--border);">
+            <select id="fmodal-person-sel">
+              <option value="">Neue Person anlegen…</option>
+            </select>
+            <input type="text" id="fmodal-person-name" placeholder="Neuer Name (z. B. Sohn / Tochter)" />
+            <select id="fmodal-age-sel">
+              <option value="allgemein">Altersstufe: Allgemein</option>
+              <option value="baby">Altersstufe: Baby</option>
+              <option value="kleinkind">Altersstufe: Kleinkind</option>
+              <option value="kind">Altersstufe: Kind</option>
+              <option value="teenager">Altersstufe: Teenager</option>
+              <option value="erwachsener">Altersstufe: Erwachsener</option>
+            </select>
+            <button type="button" id="btn-fmodal-assign" class="btn btn-good">Nur dieses Gesicht als Vorbild zuordnen</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mini-Modal zum Ändern einer Altersstufe -->
+      <div id="age-set-modal" class="face-modal-backdrop hidden">
+        <div class="card" style="width: min(400px, 92vw);">
+          <div class="inspector-header">
+            <strong id="agemodal-title">Altersstufe ändern</strong>
+            <button type="button" id="btn-agemodal-close" class="btn btn-secondary small-chip">✕</button>
+          </div>
+          <p id="agemodal-sub" class="small muted" style="margin: 0 0 12px;"></p>
+          <div class="field">
+            <span>Neue Altersstufe wählen</span>
+            <select id="agemodal-select">
+              <option value="baby">Baby</option>
+              <option value="kleinkind">Kleinkind</option>
+              <option value="kind">Kind</option>
+              <option value="teenager">Teenager</option>
+              <option value="erwachsener">Erwachsener</option>
+              <option value="allgemein">Allgemein</option>
+            </select>
+          </div>
+          <div class="form-footer" style="gap: 8px;">
+            <button type="button" id="btn-agemodal-cancel" class="btn btn-secondary">Abbrechen</button>
+            <button type="button" id="btn-agemodal-save" class="btn btn-primary">Speichern</button>
           </div>
         </div>
       </div>
@@ -584,6 +719,39 @@
             <label class="field">
               <span>Beispiele für „Wichtig“ — Standard für alles Übrige</span>
               <textarea id="cfg-important-examples" rows="3"></textarea>
+            </label>
+          </div>
+        </div>
+
+        <div class="card full-width">
+          <h3>5. Gesichtserkennung (separater Lauf im Tab „Personensuche“)</h3>
+          <p class="muted small">
+            Läuft 100 % lokal über ONNX Runtime (DirectML GPU / CPU) ausschließlich auf Bildern der Kategorie „Wichtig“ und speichert Personenzuordnungen rein in <code>data/picscan.db</code>.
+          </p>
+
+          <div class="field-row-3">
+            <label class="field">
+              <span>Mindest-Fotos pro Cluster (ignoriert seltene Personen)</span>
+              <input type="text" id="cfg-face-min-cluster" placeholder="8" />
+            </label>
+            <label class="field">
+              <span>Auto-Erkennungs-Schwellwert (0.35–0.85)</span>
+              <input type="text" id="cfg-face-match-thresh" placeholder="0.58" />
+            </label>
+            <label class="field">
+              <span>Vorschlags-Schwellwert für Rückfragen (0.25–0.75)</span>
+              <input type="text" id="cfg-face-suggest-thresh" placeholder="0.45" />
+            </label>
+          </div>
+
+          <div class="field-row-2">
+            <label class="field">
+              <span>Mindest-Gesichtsgröße in Pixeln (filtert Hintergrund-Passanten)</span>
+              <input type="text" id="cfg-face-min-size" placeholder="48" />
+            </label>
+            <label class="checkbox-item" style="margin-top: 28px;">
+              <input type="checkbox" id="cfg-face-use-gpu" />
+              <span>GPU-Beschleunigung über Windows DirectML (RTX 4070) nutzen</span>
             </label>
           </div>
 
