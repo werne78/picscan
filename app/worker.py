@@ -706,10 +706,12 @@ class ProcessingWorker:
 
             # Bereits vorhandene Videos im Video-Zielordner direkt in den permanenten Suchindex aufnehmen
             videos_indexed = 0
+            prune_roots: List[Path] = [target_root]
             if cfg.include_videos:
                 try:
                     video_root = resolve_video_target_root(cfg)
                     if video_root.is_dir():
+                        prune_roots.append(video_root.resolve())
                         vid_files = await asyncio.to_thread(
                             discover_image_files, video_root, None, include_videos=True
                         )
@@ -739,6 +741,14 @@ class ProcessingWorker:
                             videos_indexed += 1
                 except Exception:
                     pass
+
+            # Verwaiste Einträge bereinigen, deren Datei manuell im Zielordner gelöscht wurde
+            self.phase_message = "Bereinige gelöschte Dateien aus Index, Karte und Personensuche..."
+            self._broadcast("status")
+            pruned_missing_count = await asyncio.to_thread(
+                self.db.prune_missing_targets,
+                allowed_roots=prune_roots,
+            )
 
             # --- Phase 2: KI-Bewertung & Schlagworte nur für wirklich noch nicht bewertete Bilder (ohne Umsortieren) ---
             pending = [rec for pid in pending_ids if (rec := self.db.get_image(pid)) is not None]
@@ -872,6 +882,8 @@ class ProcessingWorker:
                 f"{geo_updated_count} Geodaten ergänzt",
                 f"{len(pending)} Bilder per KI katalogisiert",
             ]
+            if pruned_missing_count > 0:
+                summary_parts.insert(0, f"{pruned_missing_count} gelöschte Dateien aus dem Index entfernt")
             if imported_xmp_count > 0:
                 summary_parts.insert(1, f"{imported_xmp_count} aus XMP-Tags übernommen")
             if repaired_tags_count > 0:

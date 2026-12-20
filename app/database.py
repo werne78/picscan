@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
-from app.config import DB_FILE, ensure_data_dirs
+from app.config import DB_FILE, FACE_CROPS_DIR, THUMBNAILS_DIR, ensure_data_dirs
 
 
 def _utc_now() -> str:
@@ -927,6 +927,104 @@ class Database:
                 conn.execute("DELETE FROM images WHERE id = ?", (img_id,))
                 conn.execute("DELETE FROM images_fts WHERE rowid = ?", (img_id,))
             return len(to_delete)
+
+    def prune_missing_targets(
+        self,
+        *,
+        allowed_roots: List[Path],
+        thumbnails_dir: Path = THUMBNAILS_DIR,
+        face_crops_dir: Path = FACE_CROPS_DIR,
+    ) -> int:
+        """
+        Entfernt verwaiste Archiv-Einträge (DB, FTS5, Kartensuche, Gesichter sowie nicht mehr
+        referenzierte Thumbnails & Face-Crops), deren Zielkopie manuell gelöscht wurde.
+        Bereinigt ausschließlich Pfade unterhalb aktuell erreichbarer Zielordner (Schutz vor
+        abgesteckten Laufwerken).
+        """
+        active_roots = [
+            str(r.resolve()).lower().rstrip("\\/")
+            for r in allowed_roots
+            if r and r.is_dir()
+        ]
+        if not active_roots:
+            return 0
+
+        def _under_active_root(path_obj: Path) -> bool:
+            try:
+                p_low = str(path_obj.resolve()).lower()
+            except Exception:
+                p_low = str(path_obj).lower()
+            return any(
+                p_low == root or p_low.startswith(root + "\\") or p_low.startswith(root + "/")
+                for root in active_roots
+            )
+
+        stale_thumbs: set[str] = set()
+        stale_crops: set[str] = set()
+        deleted_count = 0
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, target_path, thumbnail_name FROM images WHERE target_path != ''"
+            ).fetchall()
+
+            to_delete: List[tuple[int, str]] = []
+            for r in rows:
+                tpath_str = str(r["target_path"] or "").strip()
+                if not tpath_str:
+                    continue
+                tpath = Path(tpath_str)
+                if not _under_active_root(tpath):
+                    continue
+                if not tpath.is_file():
+                    to_delete.append((int(r["id"]), str(r["thumbnail_name"] or "")))
+
+            if not to_delete:
+                return 0
+
+            for img_id, thumb_name in to_delete:
+                if thumb_name:
+                    stale_thumbs.add(thumb_name)
+                crop_rows = conn.execute(
+                    "SELECT crop_name FROM faces WHERE image_id = ? AND crop_name != ''",
+                    (img_id,),
+                ).fetchall()
+                for cr in crop_rows:
+                    stale_crops.add(str(cr["crop_name"]))
+                # ON DELETE CASCADE entfernt zugehörige Zeilen in `faces` automatisch
+                conn.execute("DELETE FROM images WHERE id = ?", (img_id,))
+                conn.execute("DELETE FROM images_fts WHERE rowid = ?", (img_id,))
+                deleted_count += 1
+
+            # Nur Cache-Dateien löschen, die von keinem verbleibenden Eintrag mehr genutzt werden
+            removable_thumbs: List[str] = []
+            for tname in stale_thumbs:
+                still_used = conn.execute(
+                    "SELECT 1 FROM images WHERE thumbnail_name = ? LIMIT 1", (tname,)
+                ).fetchone()
+                if still_used is None:
+                    removable_thumbs.append(tname)
+
+            removable_crops: List[str] = []
+            for cname in stale_crops:
+                still_used = conn.execute(
+                    "SELECT 1 FROM faces WHERE crop_name = ? LIMIT 1", (cname,)
+                ).fetchone()
+                if still_used is None:
+                    removable_crops.append(cname)
+
+        for tname in removable_thumbs:
+            try:
+                (thumbnails_dir / Path(tname).name).unlink(missing_ok=True)
+            except Exception:
+                pass
+        for cname in removable_crops:
+            try:
+                (face_crops_dir / Path(cname).name).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        return deleted_count
 
     def clear_all(self) -> None:
         with self._connect() as conn:

@@ -600,6 +600,84 @@ class TestPicScan(unittest.TestCase):
         self.assertEqual(len(db.get_all_persons_with_sets()), 0)
         self.assertIsNotNone(db.get_image(img_ids[0]))
 
+    def test_prune_missing_targets_cleans_db_map_faces_and_caches(self) -> None:
+        import numpy as np
+
+        db = Database(self.tmp / "prune.db")
+        thumbs_dir = self.tmp / "thumbs"
+        crops_dir = self.tmp / "crops"
+        thumbs_dir.mkdir()
+        crops_dir.mkdir()
+
+        keep_copy = self.dst / "Wichtig" / "2024" / "keep.jpg"
+        del_copy = self.dst / "Wichtig" / "2024" / "deleted.jpg"
+        _create_test_image(keep_copy, color=(80, 120, 200))
+        _create_test_image(del_copy, color=(200, 120, 80))
+
+        (thumbs_dir / "keep_t.jpg").write_bytes(b"thumb_keep")
+        (thumbs_dir / "del_t.jpg").write_bytes(b"thumb_del")
+        (crops_dir / "del_c.jpg").write_bytes(b"crop_del")
+
+        info_keep = scan_single_file(keep_copy, self.dst)
+        info_keep["thumbnail_name"] = "keep_t.jpg"
+        id_keep, _, _ = db.upsert_output_catalog_image(info_keep, inferred_category="wichtig")
+        db.save_analysis(
+            id_keep, ai_category="wichtig", ai_subcategory="Urlaub", ai_confidence=0.95,
+            ai_tag="urlaub", ai_keywords=["Urlaub", "Berge"], ai_description="Bleibt da",
+            ai_reason="Test", ai_model="test", final_category="wichtig", status="copied",
+        )
+        db.mark_copied(id_keep, str(keep_copy), status="copied")
+        db.update_geo(id_keep, has_gps=True, gps_lat=48.13, gps_lon=11.58, geo_city="München", geo_country="Deutschland")
+
+        info_del = scan_single_file(del_copy, self.dst)
+        info_del["thumbnail_name"] = "del_t.jpg"
+        id_del, _, _ = db.upsert_output_catalog_image(info_del, inferred_category="wichtig")
+        db.save_analysis(
+            id_del, ai_category="wichtig", ai_subcategory="Urlaub", ai_confidence=0.95,
+            ai_tag="strand", ai_keywords=["Strand"], ai_description="Wird gelöscht",
+            ai_reason="Test", ai_model="test", final_category="wichtig", status="copied",
+        )
+        db.mark_copied(id_del, str(del_copy), status="copied")
+        db.update_geo(id_del, has_gps=True, gps_lat=48.14, gps_lon=11.59, geo_city="München", geo_country="Deutschland")
+
+        vec = np.ones(512, dtype=np.float32)
+        vec /= np.linalg.norm(vec)
+        db.replace_faces_for_image(id_del, [{
+            "bbox_x": 0.1, "bbox_y": 0.1, "bbox_w": 0.2, "bbox_h": 0.2,
+            "det_score": 0.9, "blur_score": 100.0,
+            "embedding_blob": vec.tobytes(), "crop_name": "del_c.jpg",
+        }])
+
+        # Datei manuell im Zielordner löschen
+        del_copy.unlink()
+
+        # Sicherheits-Check: nicht erreichbarer Ordner darf nichts löschen
+        self.assertEqual(
+            db.prune_missing_targets(
+                allowed_roots=[self.tmp / "nicht_verbundenes_laufwerk"],
+                thumbnails_dir=thumbs_dir,
+                face_crops_dir=crops_dir,
+            ),
+            0,
+        )
+        self.assertIsNotNone(db.get_image(id_del))
+
+        # Bereinigung mit aktivem Zielordner entfernt verwaiste Datei überall
+        removed = db.prune_missing_targets(
+            allowed_roots=[self.dst],
+            thumbnails_dir=thumbs_dir,
+            face_crops_dir=crops_dir,
+        )
+        self.assertEqual(removed, 1)
+        self.assertIsNone(db.get_image(id_del))
+        self.assertIsNotNone(db.get_image(id_keep))
+        self.assertEqual(db.get_map_items()["total_with_gps"], 1)
+        self.assertEqual(db.search_images(query="strand")[1], 0)
+        self.assertEqual(db.get_face_stats()["total_faces"], 0)
+        self.assertFalse((thumbs_dir / "del_t.jpg").exists())
+        self.assertFalse((crops_dir / "del_c.jpg").exists())
+        self.assertTrue((thumbs_dir / "keep_t.jpg").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
