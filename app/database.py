@@ -1041,6 +1041,7 @@ class Database:
         category: str = "all",
         year: str = "",
         tag: str = "",
+        sort: str = "date_desc",
         limit: int = 80,
         offset: int = 0,
     ) -> tuple[List[Dict[str, Any]], int]:
@@ -1079,6 +1080,14 @@ class Database:
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
+        order_map = {
+            "date_desc": "CASE WHEN i.exif_date != '' THEN i.exif_date ELSE i.mtime_iso END DESC, i.id DESC",
+            "date_asc": "CASE WHEN i.exif_date != '' THEN i.exif_date ELSE i.mtime_iso END ASC, i.id ASC",
+            "name_asc": "i.file_name COLLATE NOCASE ASC, i.id ASC",
+            "name_desc": "i.file_name COLLATE NOCASE DESC, i.id DESC",
+        }
+        order_sql = order_map.get((sort or "").strip().lower(), order_map["date_desc"])
+
         with self._connect() as conn:
             total = int(
                 conn.execute(
@@ -1090,9 +1099,7 @@ class Database:
                 SELECT i.* FROM images i
                 {join_sql}
                 {where_sql}
-                ORDER BY
-                    CASE WHEN i.exif_date != '' THEN i.exif_date ELSE i.mtime_iso END DESC,
-                    i.id DESC
+                ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
                 [*params, limit, offset],
@@ -1909,6 +1916,7 @@ class Database:
         person_ids: List[int],
         age_group: str = "",
         year: str = "",
+        sort: str = "date_desc",
         limit: int = 60,
         offset: int = 0,
     ) -> tuple[List[Dict[str, Any]], int]:
@@ -1975,9 +1983,26 @@ class Database:
                 ).fetchall()
                 all_rows.extend(dict(r) for r in rows)
 
-            all_rows.sort(
-                key=lambda r: ((r.get("exif_date") or r.get("mtime_iso") or ""), int(r["id"])),
-                reverse=True,
-            )
+            sort_key = (sort or "date_desc").strip().lower()
+            if sort_key == "date_asc":
+                all_rows.sort(
+                    key=lambda r: ((r.get("exif_date") or r.get("mtime_iso") or ""), int(r["id"])),
+                    reverse=False,
+                )
+            elif sort_key == "name_asc":
+                all_rows.sort(
+                    key=lambda r: ((r.get("file_name") or "").lower(), int(r["id"])),
+                    reverse=False,
+                )
+            elif sort_key == "name_desc":
+                all_rows.sort(
+                    key=lambda r: ((r.get("file_name") or "").lower(), int(r["id"])),
+                    reverse=True,
+                )
+            else:
+                all_rows.sort(
+                    key=lambda r: ((r.get("exif_date") or r.get("mtime_iso") or ""), int(r["id"])),
+                    reverse=True,
+                )
             total = len(all_rows)
             return all_rows[offset : offset + limit], total

@@ -485,11 +485,12 @@ async def search_images(
     category: str = Query(default="all"),
     year: str = Query(default=""),
     tag: str = Query(default=""),
+    sort: str = Query(default="date_desc"),
     limit: int = Query(default=80, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> Dict[str, Any]:
     items, total = db.search_images(
-        query=q, category=category, year=year, tag=tag, limit=limit, offset=offset
+        query=q, category=category, year=year, tag=tag, sort=sort, limit=limit, offset=offset
     )
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
@@ -850,12 +851,13 @@ async def get_person_photos(
     person_ids: str = Query(default=""),
     age_group: str = Query(default=""),
     year: str = Query(default=""),
+    sort: str = Query(default="date_desc"),
     limit: int = Query(default=60, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> Dict[str, Any]:
     ids = [int(x) for x in person_ids.split(",") if x.strip().isdigit()]
     items, total = db.search_photos_by_persons(
-        person_ids=ids, age_group=age_group, year=year, limit=limit, offset=offset
+        person_ids=ids, age_group=age_group, year=year, sort=sort, limit=limit, offset=offset
     )
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 

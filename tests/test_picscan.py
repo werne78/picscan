@@ -678,6 +678,52 @@ class TestPicScan(unittest.TestCase):
         self.assertFalse((crops_dir / "del_c.jpg").exists())
         self.assertTrue((thumbs_dir / "keep_t.jpg").exists())
 
+    def test_sorting_in_keyword_and_person_search(self) -> None:
+        import numpy as np
+
+        db = Database(self.tmp / "sort.db")
+        p_anna = db.create_person("Anna")
+        s_anna = db.create_or_get_age_set(int(p_anna["id"]), age_group="erwachsener")
+        vec = np.ones(512, dtype=np.float32)
+        vec /= np.linalg.norm(vec)
+
+        specs = [
+            ("a_2022.jpg", "2022-05-10 12:00:00"),
+            ("m_2024.jpg", "2024-08-01 12:00:00"),
+            ("z_2020.jpg", "2020-01-15 12:00:00"),
+        ]
+        for fname, dt in specs:
+            p = self.src / fname
+            _create_test_image(p)
+            info = scan_single_file(p, self.src)
+            info["exif_date"] = dt
+            iid, _ = db.upsert_scanned_image(info)
+            db.save_analysis(
+                iid, ai_category="wichtig", ai_subcategory="Urlaub", ai_confidence=0.95,
+                ai_tag="urlaub", ai_keywords=["Urlaub"], ai_description="Test",
+                ai_reason="Test", ai_model="test", final_category="wichtig", status="copied",
+            )
+            db.mark_copied(iid, str(self.dst / "Wichtig" / fname), status="copied")
+            fids = db.replace_faces_for_image(iid, [{
+                "bbox_x": 0.1, "bbox_y": 0.1, "bbox_w": 0.2, "bbox_h": 0.2,
+                "det_score": 0.9, "blur_score": 100.0,
+                "embedding_blob": vec.tobytes(), "crop_name": "c.jpg",
+            }])
+            db.decide_face(fids[0], action="assign", person_id=int(p_anna["id"]), age_set_id=int(s_anna["id"]))
+
+        # Schlagwortsuche
+        self.assertEqual([r["file_name"] for r in db.search_images(category="wichtig", sort="date_desc")[0]], ["m_2024.jpg", "a_2022.jpg", "z_2020.jpg"])
+        self.assertEqual([r["file_name"] for r in db.search_images(category="wichtig", sort="date_asc")[0]], ["z_2020.jpg", "a_2022.jpg", "m_2024.jpg"])
+        self.assertEqual([r["file_name"] for r in db.search_images(category="wichtig", sort="name_asc")[0]], ["a_2022.jpg", "m_2024.jpg", "z_2020.jpg"])
+        self.assertEqual([r["file_name"] for r in db.search_images(category="wichtig", sort="name_desc")[0]], ["z_2020.jpg", "m_2024.jpg", "a_2022.jpg"])
+
+        # Personensuche
+        pid = int(p_anna["id"])
+        self.assertEqual([r["file_name"] for r in db.search_photos_by_persons(person_ids=[pid], sort="date_desc")[0]], ["m_2024.jpg", "a_2022.jpg", "z_2020.jpg"])
+        self.assertEqual([r["file_name"] for r in db.search_photos_by_persons(person_ids=[pid], sort="date_asc")[0]], ["z_2020.jpg", "a_2022.jpg", "m_2024.jpg"])
+        self.assertEqual([r["file_name"] for r in db.search_photos_by_persons(person_ids=[pid], sort="name_asc")[0]], ["a_2022.jpg", "m_2024.jpg", "z_2020.jpg"])
+        self.assertEqual([r["file_name"] for r in db.search_photos_by_persons(person_ids=[pid], sort="name_desc")[0]], ["z_2020.jpg", "m_2024.jpg", "a_2022.jpg"])
+
 
 if __name__ == "__main__":
     unittest.main()
