@@ -171,6 +171,12 @@
           <select id="search-year">
             <option value="">Alle Jahre</option>
           </select>
+          <select id="search-sort" title="Sortierung der Suchergebnisse">
+            <option value="date_desc">Neueste zuerst</option>
+            <option value="date_asc">Älteste zuerst</option>
+            <option value="name_asc">Name A → Z</option>
+            <option value="name_desc">Name Z → A</option>
+          </select>
           <button id="btn-search-go" class="btn btn-primary">Suchen</button>
           <button id="btn-search-clear" class="btn btn-secondary">Zurücksetzen</button>
         </div>
@@ -322,6 +328,12 @@
                 <option value="allgemein">Allgemein</option>
               </select>
               <input type="text" id="person-filter-year" placeholder="Jahr (z. B. 2023)" style="width: 130px;" />
+              <select id="person-filter-sort" title="Sortierung der Fotos">
+                <option value="date_desc">Neueste zuerst</option>
+                <option value="date_asc">Älteste zuerst</option>
+                <option value="name_asc">Name A → Z</option>
+                <option value="name_desc">Name Z → A</option>
+              </select>
               <button type="button" id="btn-person-rename" class="btn btn-secondary">Umbenennen</button>
               <button type="button" id="btn-person-delete" class="btn btn-danger-outline">Löschen</button>
               <button type="button" id="btn-person-clear-sel" class="btn btn-secondary">Auswahl aufheben</button>

@@ -955,6 +955,7 @@ async function runSearch(reset = true) {
     category,
     year,
     tag: activeSearchTag,
+    sort: $("search-sort").value || "date_desc",
     limit: String(SEARCH_PAGE_SIZE),
     offset: String(offset),
   });
@@ -1161,11 +1162,13 @@ $("search-input").addEventListener("keydown", (e) => {
 });
 $("search-category").addEventListener("change", () => runSearch(true));
 $("search-year").addEventListener("change", () => runSearch(true));
+$("search-sort").addEventListener("change", () => runSearch(true));
 $("btn-search-go").addEventListener("click", () => runSearch(true));
 $("btn-search-clear").addEventListener("click", () => {
   $("search-input").value = "";
   $("search-category").value = "all";
   $("search-year").value = "";
+  $("search-sort").value = "date_desc";
   activeSearchTag = "";
   loadSearchFacets();
   renderSearchEmptyPrompt();
@@ -1741,6 +1744,7 @@ async function loadPersonPhotos(reset = true) {
     person_ids: ids.join(","),
     age_group: singleSelected ? $("person-filter-age").value : "",
     year: $("person-filter-year").value.trim(),
+    sort: $("person-filter-sort").value || "date_desc",
     limit: String(PERSON_PHOTOS_PAGE_SIZE),
     offset: String(offset),
   });
@@ -1866,6 +1870,7 @@ $("btn-pinsp-reveal").addEventListener("click", async () => {
 });
 
 $("person-filter-age").addEventListener("change", () => loadPersonPhotos(true));
+$("person-filter-sort").addEventListener("change", () => loadPersonPhotos(true));
 $("person-filter-year").addEventListener("input", () => {
   clearTimeout($("person-filter-year")._t);
   $("person-filter-year")._t = setTimeout(() => loadPersonPhotos(true), 250);
