@@ -636,6 +636,7 @@ async function loadConfig() {
   $("cfg-embed-metadata").checked = c.embed_metadata_in_copies !== false;
   $("cfg-include-cat-kw").checked = c.include_category_as_keyword !== false;
   $("cfg-include-videos").checked = c.include_videos !== false;
+  if ($("cfg-auto-rotate")) $("cfg-auto-rotate").checked = c.auto_rotate_missing_exif !== false;
 
   const etBadge = $("exiftool-status-badge");
   if (etBadge && data.exiftool) {
@@ -828,6 +829,7 @@ $("settings-form").addEventListener("submit", async (e) => {
     embed_metadata_in_copies: $("cfg-embed-metadata").checked,
     include_category_as_keyword: $("cfg-include-cat-kw").checked,
     include_videos: $("cfg-include-videos").checked,
+    auto_rotate_missing_exif: $("cfg-auto-rotate") ? $("cfg-auto-rotate").checked : true,
     important_examples: $("cfg-important-examples").value.trim(),
     unimportant_examples: $("cfg-unimportant-examples").value.trim(),
     face_min_cluster_size: Math.max(2, Number($("cfg-face-min-cluster").value) || 8),
@@ -1004,7 +1006,8 @@ function buildPhotoCard(item) {
     mediaEl = document.createElement("img");
     mediaEl.loading = "lazy";
     if (item.thumbnail_name) {
-      mediaEl.src = `/api/thumbnails/${encodeURIComponent(item.thumbnail_name)}`;
+      const ver = item._rotVer ? `?v=${item._rotVer}` : "";
+      mediaEl.src = `/api/thumbnails/${encodeURIComponent(item.thumbnail_name)}${ver}`;
     }
     mediaEl.alt = item.file_name;
   }
@@ -1080,8 +1083,12 @@ function openSearchInspector(item) {
     inspImg.classList.add("hidden");
   } else {
     inspImg.classList.remove("hidden");
-    inspImg.src = `/api/images/${item.id}/preview`;
+    const ver = item._rotVer ? `?v=${item._rotVer}` : "";
+    inspImg.src = `/api/images/${item.id}/preview${ver}`;
   }
+  const canRotate = !isVideo && Boolean(item.target_path);
+  if ($("btn-insp-rot-left")) $("btn-insp-rot-left").disabled = !canRotate;
+  if ($("btn-insp-rot-right")) $("btn-insp-rot-right").disabled = !canRotate;
   $("insp-keywords").value = isVideo ? "" : parseKeywords(item.ai_keywords).join(", ");
   $("insp-keywords").disabled = isVideo;
   $("insp-description").value = isVideo ? "" : (item.ai_description || item.ai_reason || "");
@@ -1124,6 +1131,37 @@ $("btn-insp-reveal").addEventListener("click", async () => {
     showToast(err.message, true);
   }
 });
+
+async function rotateInspectedImage(degreesCw) {
+  if (!inspectedItem) return;
+  const btnL = $("btn-insp-rot-left");
+  const btnR = $("btn-insp-rot-right");
+  if (btnL) btnL.disabled = true;
+  if (btnR) btnR.disabled = true;
+  try {
+    const res = await api(`/api/images/${inspectedItem.id}/rotate`, {
+      method: "POST",
+      body: JSON.stringify({ degrees_cw: degreesCw }),
+    });
+    const updated = { ...(res.image || inspectedItem), _rotVer: Date.now() };
+    inspectedItem = updated;
+    const idx = searchItems.findIndex((x) => x.id === updated.id);
+    if (idx >= 0) searchItems[idx] = updated;
+    openSearchInspector(updated);
+    showToast(res.message || "Zielkopie verlustfrei gedreht.");
+  } catch (err) {
+    showToast(err.message, true);
+    if (btnL) btnL.disabled = false;
+    if (btnR) btnR.disabled = false;
+  }
+}
+
+if ($("btn-insp-rot-left")) {
+  $("btn-insp-rot-left").addEventListener("click", () => rotateInspectedImage(270));
+}
+if ($("btn-insp-rot-right")) {
+  $("btn-insp-rot-right").addEventListener("click", () => rotateInspectedImage(90));
+}
 
 $("btn-insp-save").addEventListener("click", async () => {
   if (!inspectedItem) return;

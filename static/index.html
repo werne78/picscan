@@ -203,6 +203,10 @@
           </div>
           <div class="inspector-actions">
             <button id="btn-insp-reveal" class="btn btn-secondary">Im Explorer anzeigen</button>
+            <div class="action-row" style="gap: 6px;">
+              <button type="button" id="btn-insp-rot-left" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach links drehen">↺ 90°</button>
+              <button type="button" id="btn-insp-rot-right" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach rechts drehen">↻ 90°</button>
+            </div>
             <span id="insp-xmp-badge" class="badge">XMP</span>
           </div>
           <label class="field">
@@ -720,6 +724,10 @@
             <label class="checkbox-item">
               <input type="checkbox" id="cfg-include-videos" />
               <span>Videos beim Transfer mit einbeziehen (separater Zielordner, Kategorie „Video“, ohne KI/Schlagworte)</span>
+            </label>
+            <label class="checkbox-item">
+              <input type="checkbox" id="cfg-auto-rotate" />
+              <span>Bilder ohne EXIF-Infos (z. B. eingescannte analoge Fotos) bei der KI-Bewertung automatisch verlustfrei drehen</span>
             </label>
           </div>
 
