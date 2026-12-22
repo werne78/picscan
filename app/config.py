@@ -91,6 +91,7 @@ class AppConfig(BaseModel):
     embed_metadata_in_copies: bool = True
     include_category_as_keyword: bool = True
     include_videos: bool = True
+    auto_rotate_missing_exif: bool = True
 
     # Lokale Gesichtserkennung (separater Lauf im Tab „Personensuche“, rein in picscan.db)
     face_use_gpu: bool = True

@@ -20,7 +20,8 @@ from app.database import Database
 from app.face_matcher import rebuild_centroids_and_match
 from app.faces import face_engine, get_face_engine_status
 from app.metadata import extract_embedded_tags, extract_gps_only
-from app.scanner import discover_image_files, is_video_file, scan_single_file
+from app.rotator import is_missing_camera_exif, rotate_copy_lossless
+from app.scanner import discover_image_files, ensure_thumbnail, is_video_file, scan_single_file
 from app.tagger import write_metadata_to_copy
 from app.text_cleanup import repair_keywords, repair_text
 
@@ -287,6 +288,7 @@ class ProcessingWorker:
                     meta_dict = json.loads(rec.get("metadata_json") or "{}")
                     metadata_summary = str(meta_dict.get("summary") or "")
                     is_obvious_screenshot = bool(meta_dict.get("is_obvious_screenshot", False))
+                    needs_rot_check = cfg.auto_rotate_missing_exif and is_missing_camera_exif(rec)
 
                     if cfg.auto_classify_obvious_screenshots and is_obvious_screenshot:
                         result = {
@@ -297,6 +299,7 @@ class ProcessingWorker:
                             "keywords": ["Screenshot", "Bildschirmfoto"],
                             "description": "Bildschirmfoto (anhand von Metadaten erkannt).",
                             "reason": "Anhand eindeutiger Metadaten (Screenshot-Name/Ordner ohne Kamera-EXIF) erkannt.",
+                            "rotation_needed": 0,
                             "model": "metadata-heuristik",
                         }
                     else:
@@ -305,6 +308,7 @@ class ProcessingWorker:
                             cfg=cfg,
                             metadata_summary=metadata_summary,
                             model_override=active_model,
+                            check_rotation=needs_rot_check,
                         )
 
                     ai_cat = result["category"]
@@ -348,6 +352,31 @@ class ProcessingWorker:
                             dest = await asyncio.to_thread(
                                 copy_image_safely, updated_rec, cfg, final_cat, seq
                             )
+                            rot_deg = int(result.get("rotation_needed") or 0)
+                            if needs_rot_check and rot_deg in {90, 180, 270}:
+                                rot_ok, _, new_w, new_h = await asyncio.to_thread(
+                                    rotate_copy_lossless,
+                                    target_path=dest,
+                                    source_path=Path(updated_rec["source_path"]),
+                                    target_root=Path(cfg.target_dir),
+                                    degrees_cw=rot_deg,
+                                    source_root=source_path,
+                                )
+                                if rot_ok:
+                                    new_thumb = await asyncio.to_thread(
+                                        ensure_thumbnail,
+                                        dest,
+                                        str(updated_rec.get("sha256") or ""),
+                                        force=True,
+                                        thumb_name_override=str(updated_rec.get("thumbnail_name") or ""),
+                                    )
+                                    if new_w > 0 and new_h > 0:
+                                        self.db.update_dimensions(
+                                            img_id,
+                                            width=new_w,
+                                            height=new_h,
+                                            thumbnail_name=new_thumb or None,
+                                        )
                             tags_ok = False
                             if cfg.embed_metadata_in_copies:
                                 kws = list(result.get("keywords") or [])
@@ -796,12 +825,41 @@ class ProcessingWorker:
                     try:
                         meta_dict = json.loads(rec.get("metadata_json") or "{}")
                         metadata_summary = str(meta_dict.get("summary") or "")
+                        needs_rot_check = cfg.auto_rotate_missing_exif and is_missing_camera_exif(rec)
                         result = await analyze_image_with_strata(
                             file_path=target_file,
                             cfg=cfg,
                             metadata_summary=metadata_summary,
                             model_override=active_model,
+                            check_rotation=needs_rot_check,
                         )
+
+                        rot_deg = int(result.get("rotation_needed") or 0)
+                        if needs_rot_check and rot_deg in {90, 180, 270}:
+                            rot_ok, _, new_w, new_h = await asyncio.to_thread(
+                                rotate_copy_lossless,
+                                target_path=target_file,
+                                source_path=Path(rec["source_path"]),
+                                target_root=target_root,
+                                degrees_cw=rot_deg,
+                                allow_target_in_place=True,
+                                source_root=source_root,
+                            )
+                            if rot_ok:
+                                new_thumb = await asyncio.to_thread(
+                                    ensure_thumbnail,
+                                    target_file,
+                                    str(rec.get("sha256") or ""),
+                                    force=True,
+                                    thumb_name_override=str(rec.get("thumbnail_name") or ""),
+                                )
+                                if new_w > 0 and new_h > 0:
+                                    self.db.update_dimensions(
+                                        img_id,
+                                        width=new_w,
+                                        height=new_h,
+                                        thumbnail_name=new_thumb or None,
+                                    )
 
                         # Bereits bekannte Kategorie aus Ordnerstruktur beibehalten, sonst KI-Ergebnis nutzen (kein Umsortieren)
                         existing_cat = rec.get("final_category") or ""

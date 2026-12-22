@@ -35,12 +35,18 @@ def compute_sha256(file_path: Path) -> str:
     return h.hexdigest()
 
 
-def ensure_thumbnail(file_path: Path, sha256: str) -> str:
+def ensure_thumbnail(
+    file_path: Path,
+    sha256: str,
+    *,
+    force: bool = False,
+    thumb_name_override: str = "",
+) -> str:
     """Erstellt ein kleines JPEG-Vorschaubild im lokalen Cache (Original unberührt)."""
     ensure_data_dirs()
-    thumb_name = f"{sha256[:20]}.jpg"
+    thumb_name = Path(thumb_name_override).name if thumb_name_override else f"{sha256[:20]}.jpg"
     thumb_path = THUMBNAILS_DIR / thumb_name
-    if thumb_path.exists():
+    if thumb_path.exists() and not force:
         return thumb_name
 
     try:

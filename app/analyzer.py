@@ -33,7 +33,20 @@ def prepare_image_base64(file_path: Path, max_dimension: int = 1024, quality: in
         return f"data:image/jpeg;base64,{encoded}"
 
 
-def build_system_prompt(cfg: AppConfig) -> str:
+def build_system_prompt(cfg: AppConfig, *, check_rotation: bool = False) -> str:
+    rotation_field = (
+        '  "rotation_needed": 0 | 90 | 180 | 270 (Grad IM UHRZEIGERSINN, um ein seitlich oder auf dem Kopf stehendes Bild/Scan aufrecht zu drehen; 0 wenn bereits aufrecht),\n'
+        if check_rotation
+        else ""
+    )
+    rotation_hint = (
+        "- Ausrichtungsprüfung (fehlende EXIF-Daten, z. B. analoger Scan): Prüfe, ob das Motiv eindeutig "
+        "auf der Seite oder auf dem Kopf steht. Gib \"rotation_needed\": 90 an, wenn das Bild 90° im Uhrzeigersinn "
+        "(nach rechts) gedreht werden muss; 270 für 90° gegen den Uhrzeigersinn (nach links); 180 wenn es auf dem "
+        "Kopf steht; sonst IMMER 0 (im Zweifel 0).\n"
+        if check_rotation
+        else ""
+    )
     return (
         "Du bist ein präziser lokaler Bild-Klassifizierer für ein privates Fotoarchiv.\n"
         "Arbeite strikt nach dem AUSSCHLUSSPRINZIP (Standard ist \"wichtig\"):\n\n"
@@ -50,6 +63,7 @@ def build_system_prompt(cfg: AppConfig) -> str:
         "Zählerstands, Schildes, Baufortschritts oder Rezepts hat Kamera-EXIF und ist trotzdem \"unwichtig\"!\n"
         "- Wenn ein Foto ein normales Motiv ohne klaren \"unwichtig\"-Charakter zeigt, vergib direkt "
         "\"wichtig\" mit hoher Konfidenz (>= 0.85) statt \"unklar\".\n"
+        f"{rotation_hint}"
         "- Antworte AUSSCHLIESSLICH mit einem validen JSON-Objekt ohne zusätzlichen Text davor oder danach.\n\n"
         "JSON-Format:\n"
         "{\n"
@@ -59,6 +73,7 @@ def build_system_prompt(cfg: AppConfig) -> str:
         '  "tag": "kurzer_tag_in_kleinbuchstaben_mit_unterstrich_max_25_zeichen",\n'
         '  "keywords": ["5 bis 10 präzise deutsche Such-Schlagworte (z.B. Urlaub, Strand, Meer, Familie, Sonnenuntergang, Hund, Sommer)"],\n'
         '  "description": "1 bis 2 kurze deutsche Sätze, was genau auf dem Bild zu sehen ist (für die Volltextsuche).",\n'
+        f"{rotation_field}"
         '  "reason": "Ein kurzer, klarer deutscher Satz zur Begründung der Kategorie."\n'
         "}"
     )
@@ -179,6 +194,13 @@ def parse_llm_json(raw_text: str) -> Dict[str, Any]:
     tag = _sanitize_tag(parsed.get("tag", subcat))
     keywords = _sanitize_keywords(parsed.get("keywords"), fallback_subcat=subcat)
 
+    raw_rot = parsed.get("rotation_needed", 0)
+    try:
+        rot_int = int(round(float(raw_rot))) % 360
+    except (TypeError, ValueError):
+        rot_int = 0
+    rotation_needed = rot_int if rot_int in {0, 90, 180, 270} else 0
+
     return {
         "category": cat,
         "subcategory": subcat,
@@ -187,6 +209,7 @@ def parse_llm_json(raw_text: str) -> Dict[str, Any]:
         "keywords": keywords,
         "description": description,
         "reason": reason,
+        "rotation_needed": rotation_needed,
         "_parsed_ok": True,
     }
 
@@ -218,6 +241,7 @@ async def analyze_image_with_strata(
     cfg: AppConfig,
     metadata_summary: str = "",
     model_override: str = "",
+    check_rotation: bool = False,
 ) -> Dict[str, Any]:
     """Sendet ein vorbereitetes Bild an den lokalen Strata-Server und liefert strukturierte Ergebnisse."""
     model = (model_override or cfg.model_name).strip()
@@ -257,7 +281,7 @@ async def analyze_image_with_strata(
             "temperature": 0.1,
             "max_tokens": max_tokens,
             "messages": [
-                {"role": "system", "content": build_system_prompt(cfg)},
+                {"role": "system", "content": build_system_prompt(cfg, check_rotation=check_rotation)},
                 {
                     "role": "user",
                     "content": [
