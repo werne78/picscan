@@ -489,6 +489,28 @@ class Database:
             row = conn.execute("SELECT * FROM images WHERE id = ?", (image_id,)).fetchone()
             return dict(row) if row else None
 
+    def update_dimensions(
+        self,
+        image_id: int,
+        *,
+        width: int,
+        height: int,
+        thumbnail_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            if thumbnail_name is not None:
+                conn.execute(
+                    "UPDATE images SET width = ?, height = ?, thumbnail_name = ?, updated_at = ? WHERE id = ?",
+                    (int(width), int(height), thumbnail_name, _utc_now(), image_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE images SET width = ?, height = ?, updated_at = ? WHERE id = ?",
+                    (int(width), int(height), _utc_now(), image_id),
+                )
+            row = conn.execute("SELECT * FROM images WHERE id = ?", (image_id,)).fetchone()
+            return dict(row) if row else None
+
     def mark_error(self, image_id: int, error_message: str) -> None:
         with self._connect() as conn:
             conn.execute(

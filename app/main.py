@@ -27,6 +27,8 @@ from app.copier import (
 from app.database import Database
 from app.face_matcher import split_face_cluster
 from app.faces import get_face_engine_status
+from app.rotator import rotate_copy_lossless
+from app.scanner import ensure_thumbnail
 from app.tagger import get_exiftool_status, write_metadata_to_copy
 from app.worker import ProcessingWorker
 
@@ -95,6 +97,10 @@ class UpdateTagsRequest(BaseModel):
     keywords: list[str]
     description: str = ""
     write_to_copy: bool = True
+
+
+class RotateImageRequest(BaseModel):
+    degrees_cw: Literal[90, 180, 270]
 
 
 class FaceScanRequest(BaseModel):
@@ -618,6 +624,51 @@ async def update_image_tags(image_id: int, req: UpdateTagsRequest) -> Dict[str, 
         tags_written=tags_written,
     )
     return {"image": updated, "tags_written": tags_written, "message": tag_message}
+
+
+@app.post("/api/images/{image_id}/rotate")
+async def rotate_image_copy(image_id: int, req: RotateImageRequest) -> Dict[str, Any]:
+    """Dreht ausschließlich die Zielkopie verlustfrei um 90°/180°/270° im Uhrzeigersinn und erneuert das Thumbnail."""
+    rec = db.get_image(image_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Bild nicht gefunden.")
+    if (rec.get("final_category") or rec.get("ai_category") or "").lower() == "video":
+        raise HTTPException(status_code=400, detail="Videos können nicht gedreht werden.")
+    target_str = str(rec.get("target_path") or "").strip()
+    if not target_str:
+        raise HTTPException(status_code=400, detail="Keine Zielkopie vorhanden — Originale werden nie verändert.")
+
+    cfg = load_config()
+    if not cfg.target_dir.strip():
+        raise HTTPException(status_code=400, detail="Kein Zielordner konfiguriert.")
+
+    target_p = Path(target_str)
+    ok, msg, new_w, new_h = await asyncio.to_thread(
+        rotate_copy_lossless,
+        target_path=target_p,
+        source_path=Path(rec["source_path"]),
+        target_root=Path(cfg.target_dir),
+        degrees_cw=int(req.degrees_cw),
+        allow_target_in_place=True,
+        source_root=Path(cfg.source_dir) if cfg.source_dir.strip() else None,
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+
+    new_thumb = await asyncio.to_thread(
+        ensure_thumbnail,
+        target_p,
+        str(rec.get("sha256") or ""),
+        force=True,
+        thumb_name_override=str(rec.get("thumbnail_name") or ""),
+    )
+    updated = db.update_dimensions(
+        image_id,
+        width=new_w or int(rec.get("width") or 0),
+        height=new_h or int(rec.get("height") or 0),
+        thumbnail_name=new_thumb or rec.get("thumbnail_name") or "",
+    )
+    return {"image": updated, "rotated_cw": int(req.degrees_cw), "message": msg}
 
 
 @app.post("/api/images/{image_id}/reveal")

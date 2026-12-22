@@ -26,7 +26,8 @@ from app.database import Database
 from app.face_matcher import rebuild_centroids_and_match
 from app.geocoder import reverse_geocode
 from app.metadata import _extract_gps_coords, extract_image_metadata, extract_video_metadata
-from app.scanner import discover_image_files, scan_single_file
+from app.rotator import compute_next_exif_orientation, is_missing_camera_exif, rotate_copy_lossless
+from app.scanner import discover_image_files, ensure_thumbnail, scan_single_file
 from app.tagger import find_exiftool, write_metadata_to_copy
 from app.text_cleanup import repair_keywords, repair_text
 
@@ -723,6 +724,57 @@ class TestPicScan(unittest.TestCase):
         self.assertEqual([r["file_name"] for r in db.search_photos_by_persons(person_ids=[pid], sort="date_asc")[0]], ["z_2020.jpg", "a_2022.jpg", "m_2024.jpg"])
         self.assertEqual([r["file_name"] for r in db.search_photos_by_persons(person_ids=[pid], sort="name_asc")[0]], ["a_2022.jpg", "m_2024.jpg", "z_2020.jpg"])
         self.assertEqual([r["file_name"] for r in db.search_photos_by_persons(person_ids=[pid], sort="name_desc")[0]], ["z_2020.jpg", "m_2024.jpg", "a_2022.jpg"])
+
+    def test_lossless_rotation_exif_mapping_and_prompt_parsing(self) -> None:
+        # 1. EXIF-Orientation Zyklus (im Uhrzeigersinn: 1 -> 6 -> 3 -> 8 -> 1)
+        self.assertEqual(compute_next_exif_orientation(1, 90), 6)
+        self.assertEqual(compute_next_exif_orientation(6, 90), 3)
+        self.assertEqual(compute_next_exif_orientation(3, 90), 8)
+        self.assertEqual(compute_next_exif_orientation(8, 90), 1)
+        self.assertEqual(compute_next_exif_orientation(1, 270), 8)
+        self.assertEqual(compute_next_exif_orientation(1, 180), 3)
+
+        # 2. Fehlende Kamera-EXIF-Erkennung (analoge Scans vs. Kamera-Fotos)
+        self.assertTrue(is_missing_camera_exif({"camera_model": "", "metadata_json": "{}"}))
+        self.assertFalse(is_missing_camera_exif({"camera_model": "Apple iPhone 15", "metadata_json": "{}"}))
+        self.assertFalse(is_missing_camera_exif({"camera_model": "", "metadata_json": '{"orientation": 6}'}))
+
+        # 3. KI-JSON-Parser für rotation_needed
+        parsed = parse_llm_json('{"category":"wichtig","subcategory":"Scan","confidence":0.9,"tag":"scan","rotation_needed":90,"reason":"Liegt quer."}')
+        self.assertEqual(parsed["rotation_needed"], 90)
+        parsed_bad = parse_llm_json('{"category":"wichtig","subcategory":"Scan","confidence":0.9,"tag":"scan","rotation_needed":45,"reason":"Ungültiger Winkel."}')
+        self.assertEqual(parsed_bad["rotation_needed"], 0)
+
+        # 4. Verlustfreie PNG-Rotation + Sicherheitsprüfung (Original bleibt unberührt)
+        orig = self.src / "scan_01.png"
+        _create_test_image(orig, size=(400, 200), color=(30, 120, 210), fmt="PNG")
+        orig_hash = hashlib.sha256(orig.read_bytes()).hexdigest()
+
+        # Originaldatei darf niemals rotiert werden
+        ok_orig, _, _, _ = rotate_copy_lossless(
+            target_path=orig, source_path=orig, target_root=self.dst, degrees_cw=90
+        )
+        self.assertFalse(ok_orig)
+
+        # Zielkopie wird verlustfrei um 90° gedreht (400x200 -> 200x400)
+        copy_p = self.dst / "Wichtig" / "2024" / "scan_01.png"
+        copy_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(orig, copy_p)
+
+        ok, msg, new_w, new_h = rotate_copy_lossless(
+            target_path=copy_p,
+            source_path=orig,
+            target_root=self.dst,
+            degrees_cw=90,
+            allow_target_in_place=True,
+            source_root=self.src,
+        )
+        self.assertTrue(ok, msg)
+        self.assertEqual((new_w, new_h), (200, 400))
+        with Image.open(copy_p) as im:
+            self.assertEqual(im.size, (200, 400))
+        # Original Bit-für-Bit unverändert
+        self.assertEqual(hashlib.sha256(orig.read_bytes()).hexdigest(), orig_hash)
 
 
 if __name__ == "__main__":
