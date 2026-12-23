@@ -199,16 +199,20 @@
             <button id="btn-insp-close" class="btn btn-secondary small-chip">✕</button>
           </div>
           <div class="detail-image-wrap" style="max-height: 300px;">
-            <img id="insp-img" alt="Vorschau" />
+            <img id="insp-img" class="clickable-zoom" alt="Vorschau" title="Klicken für Vollbild (F)" />
           </div>
           <div class="inspector-actions">
             <button id="btn-insp-reveal" class="btn btn-secondary">Im Explorer anzeigen</button>
             <div class="action-row" style="gap: 6px;">
-              <button type="button" id="btn-insp-rot-left" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach links drehen">↺ 90°</button>
-              <button type="button" id="btn-insp-rot-right" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach rechts drehen">↻ 90°</button>
+              <button type="button" id="btn-insp-fullscreen" class="btn btn-secondary small-chip" title="Vollbildmodus öffnen (Taste: F)">⛶ Vollbild</button>
+              <button type="button" id="btn-insp-rot-left" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach links drehen (Taste: L)">↺ 90° (L)</button>
+              <button type="button" id="btn-insp-rot-right" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach rechts drehen (Taste: R)">↻ 90° (R)</button>
             </div>
             <span id="insp-xmp-badge" class="badge">XMP</span>
           </div>
+          <p class="small muted" style="margin: -4px 0 10px;">
+            Tastatur: <strong>F</strong> = Vollbild · <strong>L / R</strong> = 90° drehen · <strong>← / →</strong> = Blättern · <strong>Esc</strong> = Schließen
+          </p>
           <label class="field">
             <span>Schlagworte (kommagetrennt)</span>
             <input type="text" id="insp-keywords" placeholder="z. B. Urlaub, Strand, Familie" />
@@ -222,6 +226,36 @@
           </div>
           <p id="insp-meta" class="small muted" style="margin-top: 10px;"></p>
           <p id="insp-path" class="mono small muted" style="word-break: break-all;"></p>
+        </div>
+      </div>
+
+      <!-- Vollbild-Lightbox für Schlagwortsuche -->
+      <div id="search-lightbox" class="lightbox-backdrop hidden" role="dialog" aria-modal="true" aria-label="Vollbildansicht">
+        <div class="lightbox-topbar">
+          <div class="lightbox-title-wrap">
+            <strong id="lb-title" class="mono">–</strong>
+            <span id="lb-counter" class="badge badge-muted">0 / 0</span>
+            <span id="lb-meta" class="small muted"></span>
+          </div>
+          <div class="action-row" style="gap: 6px;">
+            <button type="button" id="btn-lb-rot-left" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach links drehen (Taste: L)">↺ 90° (L)</button>
+            <button type="button" id="btn-lb-rot-right" class="btn btn-secondary small-chip" title="Zielkopie verlustfrei 90° nach rechts drehen (Taste: R)">↻ 90° (R)</button>
+            <button type="button" id="btn-lb-reveal" class="btn btn-secondary small-chip">Im Explorer</button>
+            <button type="button" id="btn-lb-close" class="btn btn-secondary small-chip" title="Vollbild schließen (Esc / F)">✕ Schließen</button>
+          </div>
+        </div>
+        <div id="lb-stage" class="lightbox-stage">
+          <button type="button" id="btn-lb-prev" class="lightbox-nav lightbox-prev" title="Vorheriges Bild (←)">‹</button>
+          <img id="lb-img" alt="Vollbild" />
+          <div id="lb-video-note" class="empty-state hidden">Vollbildvorschau ist nur für Bilder verfügbar. Nutze „Im Explorer“, um das Video abzuspielen.</div>
+          <button type="button" id="btn-lb-next" class="lightbox-nav lightbox-next" title="Nächstes Bild (→)">›</button>
+        </div>
+        <div class="lightbox-footer">
+          <div class="lightbox-caption">
+            <div id="lb-tags" class="tag-list-inline"></div>
+            <span id="lb-desc" class="small muted"></span>
+          </div>
+          <span class="small muted">Tastatur: <strong>← / →</strong> = Blättern · <strong>L / R</strong> = 90° drehen · <strong>F / Esc</strong> = Schließen</span>
         </div>
       </div>
     </section>

@@ -862,6 +862,7 @@ function hasActiveSearchCriteria() {
 }
 
 function renderSearchEmptyPrompt() {
+  closeSearchLightbox();
   searchItems = [];
   searchTotal = 0;
   inspectedItem = null;
@@ -993,6 +994,10 @@ function buildPhotoCard(item) {
   card.className = `photo-card ${inspectedItem && inspectedItem.id === item.id ? "selected" : ""}`;
   card.dataset.itemId = String(item.id);
   card.addEventListener("click", () => openSearchInspector(item));
+  card.addEventListener("dblclick", () => {
+    openSearchInspector(item);
+    openSearchLightbox(item);
+  });
 
   let mediaEl;
   if ((item.final_category || item.ai_category) === "video" && !item.thumbnail_name) {
@@ -1074,6 +1079,9 @@ searchObserver.observe($("search-load-sentinel"));
 
 function openSearchInspector(item) {
   inspectedItem = item;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+    document.activeElement.blur();
+  }
   const isVideo = (item.final_category || item.ai_category) === "video";
   document.querySelector(".search-layout").classList.add("with-inspector");
   $("search-inspector").classList.remove("hidden");
@@ -1087,6 +1095,7 @@ function openSearchInspector(item) {
     inspImg.src = `/api/images/${item.id}/preview${ver}`;
   }
   const canRotate = !isVideo && Boolean(item.target_path);
+  if ($("btn-insp-fullscreen")) $("btn-insp-fullscreen").disabled = isVideo;
   if ($("btn-insp-rot-left")) $("btn-insp-rot-left").disabled = !canRotate;
   if ($("btn-insp-rot-right")) $("btn-insp-rot-right").disabled = !canRotate;
   $("insp-keywords").value = isVideo ? "" : parseKeywords(item.ai_keywords).join(", ");
@@ -1132,12 +1141,113 @@ $("btn-insp-reveal").addEventListener("click", async () => {
   }
 });
 
-async function rotateInspectedImage(degreesCw) {
+let searchRotating = false;
+let lightboxOpen = false;
+
+function renderSearchLightbox(item) {
+  if (!item) return;
+  const isVideo = (item.final_category || item.ai_category) === "video";
+  const idx = searchItems.findIndex((x) => x.id === item.id);
+  const totalDisp = searchTotal || searchItems.length;
+  $("lb-title").textContent = item.file_name || "–";
+  $("lb-counter").textContent = idx >= 0 ? `${idx + 1} / ${totalDisp}` : `– / ${totalDisp}`;
+
+  const metaParts = [];
+  const loc = [item.geo_city, item.geo_country].filter(Boolean).join(", ");
+  if (loc) metaParts.push(`📍 ${loc}`);
+  if (item.exif_date) metaParts.push(item.exif_date);
+  if (item.camera_model) metaParts.push(item.camera_model);
+  if (item.width && item.height) metaParts.push(`${item.width}×${item.height}`);
+  $("lb-meta").textContent = metaParts.join(" · ");
+
+  const lbImg = $("lb-img");
+  const lbVidNote = $("lb-video-note");
+  if (isVideo) {
+    lbImg.classList.add("hidden");
+    lbImg.src = "";
+    lbVidNote.classList.remove("hidden");
+  } else {
+    lbVidNote.classList.add("hidden");
+    lbImg.classList.remove("hidden");
+    const ver = item._rotVer ? `?v=${item._rotVer}` : "";
+    lbImg.src = `/api/images/${item.id}/preview${ver}`;
+  }
+
+  const canRotate = !isVideo && Boolean(item.target_path);
+  $("btn-lb-rot-left").disabled = !canRotate;
+  $("btn-lb-rot-right").disabled = !canRotate;
+  $("btn-lb-prev").disabled = idx <= 0;
+  $("btn-lb-next").disabled = idx < 0 || (idx + 1 >= searchItems.length && searchItems.length >= searchTotal);
+
+  const tagsEl = $("lb-tags");
+  tagsEl.innerHTML = "";
+  if (!isVideo) {
+    parseKeywords(item.ai_keywords).forEach((kw) => {
+      const span = document.createElement("span");
+      span.className = "mini-tag";
+      span.textContent = kw;
+      tagsEl.appendChild(span);
+    });
+  }
+  $("lb-desc").textContent = isVideo ? "" : (item.ai_description || item.ai_reason || "");
+}
+
+function openSearchLightbox(item = inspectedItem) {
+  if (!item) return;
+  const isVideo = (item.final_category || item.ai_category) === "video";
+  if (isVideo && !lightboxOpen) return;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+    document.activeElement.blur();
+  }
+  lightboxOpen = true;
+  $("search-lightbox").classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+  renderSearchLightbox(item);
+}
+
+function closeSearchLightbox() {
+  if (!lightboxOpen) return;
+  lightboxOpen = false;
+  $("search-lightbox").classList.add("hidden");
+  $("lb-img").src = "";
+  document.body.style.overflow = "";
+}
+
+async function navigateSearchItem(delta) {
   if (!inspectedItem) return;
-  const btnL = $("btn-insp-rot-left");
-  const btnR = $("btn-insp-rot-right");
-  if (btnL) btnL.disabled = true;
-  if (btnR) btnR.disabled = true;
+  const idx = searchItems.findIndex((x) => x.id === inspectedItem.id);
+  if (idx < 0) return;
+  const nextIdx = idx + delta;
+  if (nextIdx < 0) return;
+  if (nextIdx >= searchItems.length) {
+    if (searchItems.length < searchTotal && !searchLoading) {
+      await runSearch(false);
+    }
+    if (nextIdx >= searchItems.length) return;
+  }
+  const target = searchItems[nextIdx];
+  openSearchInspector(target);
+  if (lightboxOpen) {
+    renderSearchLightbox(target);
+  }
+  // Nahe am Ende vorab nächste Seite nachladen
+  if (searchItems.length - nextIdx <= 5 && searchItems.length < searchTotal && !searchLoading) {
+    runSearch(false);
+  }
+}
+
+async function rotateInspectedImage(degreesCw) {
+  if (!inspectedItem || searchRotating) return;
+  const isVideo = (inspectedItem.final_category || inspectedItem.ai_category) === "video";
+  if (isVideo || !inspectedItem.target_path) return;
+  searchRotating = true;
+  const btns = [
+    $("btn-insp-rot-left"),
+    $("btn-insp-rot-right"),
+    $("btn-lb-rot-left"),
+    $("btn-lb-rot-right"),
+  ].filter(Boolean);
+  btns.forEach((b) => (b.disabled = true));
   try {
     const res = await api(`/api/images/${inspectedItem.id}/rotate`, {
       method: "POST",
@@ -1148,11 +1258,13 @@ async function rotateInspectedImage(degreesCw) {
     const idx = searchItems.findIndex((x) => x.id === updated.id);
     if (idx >= 0) searchItems[idx] = updated;
     openSearchInspector(updated);
+    if (lightboxOpen) renderSearchLightbox(updated);
     showToast(res.message || "Zielkopie verlustfrei gedreht.");
   } catch (err) {
     showToast(err.message, true);
-    if (btnL) btnL.disabled = false;
-    if (btnR) btnR.disabled = false;
+    btns.forEach((b) => (b.disabled = false));
+  } finally {
+    searchRotating = false;
   }
 }
 
@@ -1162,6 +1274,65 @@ if ($("btn-insp-rot-left")) {
 if ($("btn-insp-rot-right")) {
   $("btn-insp-rot-right").addEventListener("click", () => rotateInspectedImage(90));
 }
+if ($("btn-insp-fullscreen")) {
+  $("btn-insp-fullscreen").addEventListener("click", () => openSearchLightbox());
+}
+if ($("insp-img")) {
+  $("insp-img").addEventListener("click", () => openSearchLightbox());
+}
+if ($("btn-lb-close")) {
+  $("btn-lb-close").addEventListener("click", closeSearchLightbox);
+}
+if ($("btn-lb-rot-left")) {
+  $("btn-lb-rot-left").addEventListener("click", () => rotateInspectedImage(270));
+}
+if ($("btn-lb-rot-right")) {
+  $("btn-lb-rot-right").addEventListener("click", () => rotateInspectedImage(90));
+}
+if ($("btn-lb-prev")) {
+  $("btn-lb-prev").addEventListener("click", () => navigateSearchItem(-1));
+}
+if ($("btn-lb-next")) {
+  $("btn-lb-next").addEventListener("click", () => navigateSearchItem(1));
+}
+if ($("btn-lb-reveal")) {
+  $("btn-lb-reveal").addEventListener("click", () => $("btn-insp-reveal").click());
+}
+if ($("lb-stage")) {
+  $("lb-stage").addEventListener("click", (e) => {
+    if (e.target === $("lb-stage")) closeSearchLightbox();
+  });
+}
+
+// Tastatur-Shortcuts in der Schlagwortsuche (Inspektor & Vollbild)
+document.addEventListener("keydown", (e) => {
+  if (!$("tab-search").classList.contains("active") || !inspectedItem) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+
+  const k = e.key.toLowerCase();
+  if (k === "f" || e.code === "Space") {
+    e.preventDefault();
+    if (lightboxOpen) closeSearchLightbox();
+    else openSearchLightbox();
+  } else if (k === "l") {
+    e.preventDefault();
+    rotateInspectedImage(270);
+  } else if (k === "r") {
+    e.preventDefault();
+    rotateInspectedImage(90);
+  } else if (e.key === "ArrowRight") {
+    e.preventDefault();
+    navigateSearchItem(1);
+  } else if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    navigateSearchItem(-1);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    if (lightboxOpen) closeSearchLightbox();
+    else $("btn-insp-close").click();
+  }
+});
 
 $("btn-insp-save").addEventListener("click", async () => {
   if (!inspectedItem) return;
